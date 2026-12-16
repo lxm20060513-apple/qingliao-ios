@@ -7,30 +7,18 @@ struct HermesShortcutSheet: View {
     var onPick: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    // 官方命令（hermes-agent 文档）：命令 + 中文功能注释
+    // v4.0.121（2026-10-11）：只保留轻聊里**真正生效**的命令——后端 stream_api._worker 就地应答，
+    // 不调用模型（实测 0.01s、toolSeq=0）。其余 Hermes CLI 命令（/model /skills /cron /memory…）
+    // 在轻聊里不生效：api_server 侧没有斜杠命令拦截，点了只是把文本发给模型自由发挥
+    // （线上实测 /new 被当普通消息跑出 71 步工具 / 23.5 分钟），属「可见入口不可用」，已下线。
+    // v4.0.x：新增 /status（会话速览）、/usage（token 用量）——同为后端就地应答，零模型往返。
+    // 等价功能都在 App 内：模型→设置·模型管理，记忆→设置·AI 记忆，技能→工作台·技能库，
+    // 定时任务→工作台·定时任务（v4.0.x 从设置页移入工作台工具格；「任务中心」入口 v4.0.109 已删）。
     private let items: [(cmd: String, desc: String)] = [
-        ("/help", "查看全部可用命令"),
         ("/new", "开启全新会话（清空上下文）"),
-        ("/model deepseek-v4-flash", "切换模型（如 deepseek-v4-flash）"),
-        ("/compress", "压缩当前上下文，节省 token"),
-        ("/memory", "查看与管理 AI 记忆"),
-        ("/skills", "浏览、搜索、安装技能"),
-        ("/skill <名称>", "加载指定技能到当前会话"),
-        ("/cron", "定时任务管理（查看/创建/暂停）"),
-        ("/voice on", "开启语音对话模式"),
-        ("/voice off", "关闭语音模式"),
-        ("/undo", "撤销上一轮对话"),
-        ("/title <名称>", "给当前会话命名"),
-        ("/usage", "查看 Token 用量统计"),
-        ("/status", "查看会话与系统状态"),
-        ("/personality <名称>", "切换 AI 人格"),
-        ("/reasoning high", "设置思考深度（none/low/medium/high）"),
-        ("/background <任务>", "后台运行长任务（不阻塞对话）"),
-        ("/queue <任务>", "排队等待下一轮处理"),
-        ("/fast", "切换优先快速处理"),
-        ("/resume <名称>", "恢复历史会话"),
-        ("/sethome", "把当前聊天设为默认投递位置"),
-        ("/update", "更新 Hermes 到最新版"),
+        ("/status", "当前会话速览（会话号/历史条数/工具开关）"),
+        ("/usage", "Token 用量（今日/本月，读 NAS 账本）"),
+        ("/help", "查看轻聊里可用的指令"),
     ]
 
     var body: some View {
@@ -43,15 +31,15 @@ struct HermesShortcutSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Text(item.cmd)
-                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .font(.system(size: Typography.subhead, weight: .medium, design: .monospaced))
                                 .foregroundStyle(Color.accentColor)
                             Text(item.desc)
-                                .font(.system(size: 12))
+                                .font(.system(size: Typography.subhead))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                             Spacer()
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, Spacing.xs)
                     }
                 }
             }
@@ -98,18 +86,18 @@ struct QuickPromptSheet: View {
         VStack(spacing: 0) {
             HStack {
                 Text("快捷指令")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: Typography.title, weight: .bold))
                 Spacer()
                 Button { dismiss() } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 22))
+                        .font(.system(size: Typography.titleXL))
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 18)
             .padding(.top, 18)
-            .padding(.bottom, 10)
+            .padding(.bottom, Spacing.lg)
 
             ScrollView {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -120,29 +108,134 @@ struct QuickPromptSheet: View {
                         } label: {
                             VStack(spacing: 6) {
                                 Image(systemName: p.icon)
-                                    .font(.system(size: 18))
+                                    .font(.system(size: Typography.headline))
                                     .foregroundStyle(Color.accentColor)
                                 Text(p.name)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: Typography.subhead, weight: .medium))
                                     .foregroundStyle(.primary)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
+                            .padding(.vertical, Spacing.section)
                             .background(Color(uiColor: .secondarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                                RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(Tint.faint), lineWidth: 0.8)
                             )
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Spacing.xxl)
                 .padding(.bottom, 20)
             }
         }
-        .background(Color(uiColor: .systemBackground))
+    }
+}
+
+// MARK: - v3.9.48 输入栏展开态的「模型快选」（右下角胶囊 → 点一下就切走）
+
+/// 和设置里的「模型管理」(`ModelSheet`) 分工：那张面板管**provider 增删 / 同步 / TTS / 视觉模型**，
+/// 这里只管"当场换一个模型接着聊"——选完即写即收起。
+/// 数据同源 `ModelProvidersCache`（模型管理每次同步成功都会落这份缓存），
+/// 所以本面板**零网络请求**、打开就是列表；从没同步过才只剩去设置那一条路。
+/// ⚠️ 写的是主模型两把 key（`qingliao_model` / `qingliao_provider`），与 `ModelSheet.setModel` 同一口径；
+///    配了 Agent 模型时它不生效（视觉 > Agent > 主），面板顶部照 `ModelSheet` 的话术把这件事说清楚，
+///    不静默骗人。
+struct ComposerModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    // 默认值必须与全站其余读点逐字一致（自查清单第 3 条）
+    @AppStorage("qingliao_model") private var modelName = "deepseek-v4-flash"
+    @AppStorage("qingliao_provider") private var provider = "opencode"
+    @AppStorage(UserDefaultsKey.agentModel) private var agentModel = ""
+
+    private let groups: [(id: String, models: [String])]
+
+    init() { groups = ModelProvidersCache.load() }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if groups.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "cube.box")
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(.tertiary)
+                        Text("还没有可选的模型")
+                            .font(.system(size: Typography.subhead))
+                            .foregroundStyle(.secondary)
+                        Text("先到 设置 › 模型管理 同步一次模型列表")
+                            .font(.system(size: Typography.tiny))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        if !agentModel.isEmpty {
+                            Section {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: Typography.subhead))
+                                        .foregroundStyle(.orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("聊天实际使用 Agent 模型：\(agentModel)")
+                                            .font(.system(size: Typography.subhead, weight: .medium))
+                                        Text("配置了 Agent 模型时优先使用，这里换主模型不生效；可在设置页「Agent 模型」改为跟随主模型")
+                                            .font(.system(size: Typography.tiny))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                        }
+                        ForEach(groups, id: \.id) { g in
+                            Section(g.id) {
+                                ForEach(g.models, id: \.self) { m in
+                                    modelRow(m, in: g.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("切换模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func modelRow(_ m: String, in p: String) -> some View {
+        Button {
+            modelName = m
+            provider = p
+            Haptics.success()
+            dismiss()
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(m)
+                        .font(.system(size: Typography.subhead))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(p)
+                        .font(.system(size: Typography.tiny))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+                if m == modelName && p == provider {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换到模型 \(m)（\(p)）")
     }
 }
 
