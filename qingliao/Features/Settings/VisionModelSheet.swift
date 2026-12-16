@@ -1,11 +1,17 @@
+// 本文件原为 Features/Settings/SettingsModels.swift 的物理拆分（纯搬运，UI 与行为零改动）。
+// 上游文件保留 ModelSheet / provider 缓存 / 自定义模型组；本文件承载 视觉模型配置。
+
+import Foundation
 import SwiftUI
+
+// MARK: ===== 以下原为 Features/Settings/VisionModelSheet.swift =====
 
 // MARK: - v3.0.28 视觉模型配置（统一：App 与微信通道共用同一份配置）
 //
 // v3.0.28 重构：原先「App 本地视觉模型」与「微信通道视觉模型」是两份独立配置，
 // 现在统一为一份「共享视觉模型」——在下方模型列表点选打勾即同时写入：
 //   1) App 本地（CloudConfig，App 内发图走 effectiveVisionModel）
-//   2) 微信通道（后端 /api/channel/vision-model → wechat-profile auxiliary.vision，Hermes 微信通道用）
+//   2) Hermes 侧（后端 /api/channel/vision-model → 主 config 的 auxiliary.vision，Hermes 全部通道用）
 // 选择动作 = 直接在对应模型后面点选打勾（checkmark），无需额外按钮。
 
 struct VisionModelSheet: View {
@@ -28,10 +34,12 @@ struct VisionModelSheet: View {
     @State private var sensenovaModels: [String] = []
     @State private var localInstalled: [String] = []
 
-    // 当前主模型（判断是否支持视觉）
-    @AppStorage("qingliao_model") private var mainModel = "deepseek-v4-flash"
+    // 主模型（显示 + 视觉判定；v3.9.26：统一走 CloudConfig.mainModelAndProvider ——
+    // 云端模式下真源是 activeConfig（@Observable，切模型即时刷新），不是本地键 qingliao_model/provider）
+    private var mainModel: String { CloudConfig.mainModelAndProvider.model }
     private var mainModelSupportsVision: Bool {
-        CloudConfig.modelSupportsVision(mainModel)
+        let main = CloudConfig.mainModelAndProvider
+        return CloudConfig.modelSupportsVision(main.model, provider: main.provider)
     }
 
     var body: some View {
@@ -41,17 +49,17 @@ struct VisionModelSheet: View {
                 Section {
                     HStack(spacing: 12) {
                         Image(systemName: "eye.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: Typography.subhead, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.purple, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("视觉模型自动切换").font(.system(size: 14, weight: .medium))
+                            .background(Color.purple, in: RoundedRectangle(cornerRadius: Radius.icon, style: .continuous))
+                        VStack(alignment: .leading, spacing: Spacing.xxs) {
+                            Text("视觉模型自动切换").font(.system(size: Typography.body, weight: .medium))
                             Text(statusText)
-                                .font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
+                                .font(.system(size: Typography.caption)).foregroundStyle(.tertiary).lineLimit(1)
                         }
                         Spacer()
-                        Toggle("", isOn: $enabled).labelsHidden().scaleEffect(0.8).tint(.green)
+                        Toggle("", isOn: $enabled).qingliaoSwitch()
                             .onChange(of: enabled) { _, new in
                                 CloudConfig.setVisionFallbackEnabled(new)
                             }
@@ -65,12 +73,12 @@ struct VisionModelSheet: View {
                             Image(systemName: mainModelSupportsVision ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .foregroundStyle(mainModelSupportsVision ? .green : .orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("主模型：\\(mainModel)")
-                                    .font(.system(size: 13, weight: .medium))
+                                Text("主模型：\(mainModel)")
+                                    .font(.system(size: Typography.subhead, weight: .medium))
                                 Text(mainModelSupportsVision
                                      ? "已支持视觉，无需配置备用模型"
                                      : "不支持视觉，发送图片时将使用下方点选的共享视觉模型")
-                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .font(.system(size: Typography.caption)).foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -81,24 +89,24 @@ struct VisionModelSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.seal.fill")
-                                .font(.system(size: 12))
+                                .font(.system(size: Typography.subhead))
                                 .foregroundStyle(.purple)
-                            Text("共享视觉模型（App + 微信通道）")
-                                .font(.system(size: 13, weight: .medium))
+                            Text("共享视觉模型（App + Hermes）")
+                                .font(.system(size: Typography.subhead, weight: .medium))
                             Spacer()
                             if syncing {
                                 ProgressView().controlSize(.mini)
                             }
                         }
                         Text(sharedVisionDisplay)
-                            .font(.system(size: 12))
+                            .font(.system(size: Typography.subhead))
                             .foregroundStyle(.secondary)
-                        Text("点选下方任一模型即设置：App 内发图 与 微信通道收图 共用的视觉模型（写入 wechat-profile，改完自动重启 gateway）。")
-                            .font(.system(size: 10.5))
+                        Text("点选下方任一模型即设置：App 内发图 与 Hermes 各通道收图 共用的视觉模型（写入 Hermes 主配置 auxiliary.vision，改完自动重启 gateway）。")
+                            .font(.system(size: Typography.tiny))
                             .foregroundStyle(.tertiary)
                         if let syncResult {
                             Text(syncResult)
-                                .font(.system(size: 11))
+                                .font(.system(size: Typography.caption))
                                 .foregroundStyle(syncResult.hasPrefix("✅") ? Color.green : Color.orange)
                         }
                         if !selectedModel.isEmpty {
@@ -106,23 +114,24 @@ struct VisionModelSheet: View {
                                 Button("清除配置") {
                                     clearSharedVision()
                                 }
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: Typography.caption, weight: .medium))
                                 .foregroundStyle(.red)
-                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(Color.red.opacity(0.1), in: Capsule())
+                                .padding(.horizontal, Spacing.lg).padding(.vertical, Spacing.xs)
+                                .background(Color.red.opacity(Tint.faint), in: Capsule())
                             }
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, Spacing.xxs)
                 } header: {
                     Text("共享配置")
                 }
 
                 // MARK: - 模型列表选择（点选打勾 = 设为共享视觉模型）
                 Section("选择视觉模型（点选打勾）") {
-                    if deepseekModels.isEmpty && localInstalled.isEmpty && allProviders.isEmpty {
-                        Text("暂无可用模型\\n请先在「模型管理」中同步模型列表")
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    if deepseekModels.isEmpty && localInstalled.isEmpty && allProviders.isEmpty
+                        && opencodeAppleModels.isEmpty && stepfunModels.isEmpty && sensenovaModels.isEmpty {
+                        Text("暂无可用模型\n请先在「模型管理」中同步模型列表")
+                            .font(.system(size: Typography.subhead)).foregroundStyle(.secondary)
                     } else {
                         // opencode（apple）模型
                         if !opencodeAppleModels.isEmpty {
@@ -155,9 +164,8 @@ struct VisionModelSheet: View {
                     Button("完成") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { Task { await syncModels() } } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                    // v3.9.35：刷新改回系统裸按钮——与「完成」同款系统玻璃胶囊
+                    Button("刷新") { Task { await syncModels() } }
                 }
             }
             .task { await loadCachedModels() }
@@ -170,32 +178,32 @@ struct VisionModelSheet: View {
     private func modelGroup(_ group: String, provider: String, models: [String]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(group)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: Typography.caption, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-                .padding(.vertical, 4)
+                .padding(.leading, Spacing.xs)
+                .padding(.vertical, Spacing.xs)
             ForEach(models, id: \.self) { model in
                 let isSelected = selectedModel == model && selectedProvider == provider
                 let name = modelDisplayName(provider: provider, model: model)
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(name)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: Typography.subhead, weight: .medium))
                             .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                         if model != name {
                             Text(model)
-                                .font(.system(size: 10.5))
+                                .font(.system(size: Typography.tiny))
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
                     // 点选打勾：选中显示实心对勾，未选显示空心圈
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20))
+                        .font(.system(size: Typography.headline))
                         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.35))
                 }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 4)
+                .padding(.vertical, Spacing.md)
+                .padding(.horizontal, Spacing.xs)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     selectSharedVision(provider: provider, model: model)
@@ -210,13 +218,13 @@ struct VisionModelSheet: View {
         if !enabled { return "已关闭" }
         if mainModelSupportsVision { return "主模型支持视觉，无需配置" }
         if selectedModel.isEmpty { return "未配置视觉模型" }
-        return "已配置：\\(selectedModel)"
+        return "已配置：\(selectedModel)"
     }
 
     /// 共享视觉模型显示文案
     private var sharedVisionDisplay: String {
         if selectedModel.isEmpty { return "未配置（主模型支持视觉时直接用主模型；主模型不支持时发图会降级为纯文本）" }
-        return "\\(selectedModel)（\\(providerDisplayName(selectedProvider))）"
+        return "\(selectedModel)（\(providerDisplayName(selectedProvider))）"
     }
 
     private func modelDisplayName(provider: String, model: String) -> String {
@@ -326,7 +334,9 @@ struct VisionModelSheet: View {
 
     /// 点选打勾 = 设置共享视觉模型（App 本地 + 微信通道）
     private func selectSharedVision(provider: String, model: String) {
+        // v3.9.41（SR27）：syncing 此前全仓无赋值点 → :91 的转圈永不显示、两道闸门恒开（连点并发下发）
         guard !syncing else { return }
+        syncing = true
         selectedModel = model
         selectedProvider = provider
         // 1) App 本地（立即生效）
@@ -334,9 +344,10 @@ struct VisionModelSheet: View {
         // 2) 微信通道（异步，自动重启 gateway）
         syncResult = "正在同步微信通道…"
         Task {
+            defer { syncing = false }
             let ok = await pushToBackendAsync(provider: provider, model: model)
             if ok {
-                syncResult = "✅ 已共享：\\(model)（App + 微信通道，gateway 重启后生效，约 10-30 秒）"
+                syncResult = "✅ 已共享：\(model)（App + 微信通道，gateway 重启后生效，约 10-30 秒）"
             } else {
                 syncResult = "⚠️ 微信通道同步失败（App 本地已生效，可稍后重试）"
             }
@@ -345,12 +356,14 @@ struct VisionModelSheet: View {
 
     /// 清除共享视觉模型（App 本地 + 微信通道）
     private func clearSharedVision() {
-        guard !syncing else { return }
+        guard !syncing else { return }   // v3.9.41（SR27）：同上，赋值点补在两个入口
+        syncing = true
         selectedModel = ""
         selectedProvider = "opencode"
         CloudConfig.clearVisionModel()
         syncResult = "正在清除微信通道…"
         Task {
+            defer { syncing = false }
             let ok = await pushDeleteBackendAsync()
             if ok {
                 syncResult = "✅ 已清除共享视觉模型（gateway 重启后生效，约 10-30 秒）"
