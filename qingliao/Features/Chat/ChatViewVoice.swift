@@ -1,15 +1,57 @@
 // MARK: - ChatView 语音转文字（从 ChatView.swift 拆出，v3.0.81）
+//
+// v3.9.3：整条链路换成**设备端实时转写**（iOS 26 SpeechAnalyzer + SpeechTranscriber）
+//   · 边说边出字：按住说话时 volatile 结果直接流进输入框
+//   · 音频不上传（设备端识别），无时长上限，无网络依赖
+//   · 本地/云端双模式都能用 —— 原来「云端模式无后端 ASR」把语音入口整块屏蔽了（v3.0.4）
+//   详见 Core/LiveSpeechTranscriber.swift 头部注释（含 v2.0.85「侧载必闪退」误判的复盘）
 
 import SwiftUI
 
 extension ChatView {
     /// v2.0.96：退出语音转文字模式（按钮/空白点击共用）
-    /// v2.0.96c：停止录音 → 上传转写 → 文字回填输入框
-    /// v3.0.19：语音指令模式退出 → 停止录音 → 转写 → 自动发送（uploadAndTranscribe 内分支）
+    /// v3.9.3：停止识别 → 定稿 → 文本留在输入框（不再上传音频）
     func exitVoiceMode() {
-        guard voiceMode else { return }
-        withAnimation(.easeOut(duration: 0.2)) { voiceMode = false }
-        uploadAndTranscribe()   // v3.0.77 整段录音：uploadAndTranscribe 内统一 stop() 取完整音频
+        voiceStartToken += 1   // v3.9.3：作废任何"正在准备中"的启动（模型下载期间用户已点取消）
+        // v3.9.14：原来只看 voiceMode —— 但它是「已进入语音模式的 UI 旗标」，与「识别器是否在跑」是两件事
+        // （v3.9.9 就文本源踩过同一个坑）。若识别器还在跑却直接 return，会漏掉：定稿上屏、
+        // 「零结果自动上报」诊断、以及音频会话释放（麦克风一直占着）。
+        guard voiceMode || liveSpeech.isRunning else { return }
+        withAnimation(Motion.snap) { voiceMode = false }
+        transcribing = true
+        Task {
+            let text = await liveSpeech.stop()
+            transcribing = false
+            voiceDiag = liveSpeech.diagnostics
+            // v3.9.9：录音期间一个中间结果都没出（= 实时出字没生效）→ 自动上报一条诊断到后端
+            // （data/diag/reports.jsonl），含 V/F 结果计数 + T/D/Y 音频三级计数 + 首结果耗时，
+            // 这样"为什么不出字"不用再靠用户复述，直接读后端即可定位断在哪一级。
+            // 正常会话（有中间结果）不上报，避免污染诊断流。
+            if liveSpeech.volatileCount == 0 {
+                let env = DiagnosticsStore.env()
+                // 宿主类型是 DiagnosticsPayload（DiagEvent 是同文件里的另一个类型——
+                // 又一次"文件名叫 A、类型叫 B"：声明在 `enum DiagnosticsPayload` 上，别照直觉写 DiagEvent）
+                let ev = DiagnosticsPayload.makeEvent(kind: "voice", env: env,
+                                             summary: "语音实时出字为 0：\(liveSpeech.resultStats) \(liveSpeech.pipeStats)",
+                                             stack: liveSpeech.diagnostics + "\n文字长度=\(text.count)")
+                _ = DiagnosticsStore.enqueue(ev)
+                Task { _ = await DiagnosticsUploader.flushPending() }
+                NSLog("[VOICE] 零中间结果，已上报诊断：\(liveSpeech.resultStats) \(liveSpeech.pipeStats)")
+            }
+            if liveSpeech.lastRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // 一句话都没识别出来（说话太短 / 没靠近麦克风 / 环境太吵）
+                voiceTooShort = true
+                NSLog("[VOICE] 未识别到内容 \(voiceDiag)")
+            } else {
+                // v4.0.103 待做池 #5：**必须走写入口** —— 语音定稿这一次文本变化不经过
+                // ChatView.swift 的 liveText 观察（那边守卫是 `voiceMode || liveSpeech.isRunning`，
+                // 而 exitVoiceMode 第 20 行已把 voiceMode 置 false、performStop 里 isRunning 也先落，
+                // 定稿这次恒被 return）。原来这里直写 inputText = 盘上永远是最后一次**中间结果**
+                // ——「录完音直接杀后台」回来是缺尾缺标点的半句。别再改回直写。
+                setInputText(text)
+                Haptics.notify(.success)
+            }
+        }
     }
 
     /// v3.0.19：限流/服务错误 → 用户友好提示（429/rate limit/tpm exhausted → 建议换模型路由）
@@ -27,97 +69,68 @@ extension ChatView {
         return brief
     }
 
-    /// v2.0.96c：上传录音转写（服务器 faster-whisper）
-    /// v2.0.100：transcribing 动画（输入框「语音转换中…」+ 按钮转圈）+ 完成/失败震动
-    /// v2.0.101：停止按钮（transcribeToken 代次——停止/重录使旧 Task 结果作废，杜绝竞态回填）
-    /// v3.0.77：移除 v3.0.36 分段流式——分段每 2s 对录音器 stop/resume（局部/独立文件名）导致段音频读不到，
-    ///          语音转文字恒判"录音太短"。改回整段录音一次转写（v3.0.35 稳定方式）。
-    /// v3.1.4+：stop() 返回 nil 时（音频会话未就绪就松手），静默跳过不报错
-    func uploadAndTranscribe() {
-        // 整段录音：松手后取完整音频一次 ASR（不依赖分段 voiceSegments）
-        guard let url = voiceRecorder.stop() else {
-            voiceDiag = "stop()=nil recordOK=\(String(describing: voiceRecorder.lastRecordOK))"
-            NSLog("[VOICE] \(voiceDiag)")
-            // v3.1.4+：音频会话未就绪就松手（异步启动中），不显示错误提示（用户无感知）
-            return
-        }
-        let exists = FileManager.default.fileExists(atPath: url.path)
-        let sz: Int = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? -1
-        voiceDiag = "size=\(sz) exists=\(exists) recordOK=\(String(describing: voiceRecorder.lastRecordOK)) ver=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")"
-        NSLog("[VOICE] \(voiceDiag)")
-        guard exists, let data = try? Data(contentsOf: url), data.count > 100 else {
-            voiceDiag += " → data≤100B"
-            NSLog("[VOICE] tooShort \(voiceDiag)")
-            voiceTooShort = true
-            return
-        }
-        NSLog("[VOICE] OK data.count=\(data.count)")
-        transcribeToken += 1
-        let token = transcribeToken
-        transcribing = true
-        Task {
-            do {
-                let text = try await auth.asrTranscribe(data)
-                guard token == transcribeToken else { return }
-                transcribing = false
-                if !text.isEmpty {
-                    if inputText.isEmpty {
-                        inputText = text
-                        UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    }
-                } else {
-                    voiceTooShort = true
-                }
-            } catch {
-                transcribing = false
-                guard token == transcribeToken else { return }
-                voiceTooShort = true
-            }
-        }
-    }
-
-    // v3.0.77：移除 v3.0.36 分段流式（startVoiceSegments/flushVoiceSegment/stopVoiceSegments）——整段录音无分段循环
-
-    /// v2.0.101：停止转写（代次递增使旧 Task 结果作废 + 立即隐藏转换动画）
-    func stopTranscribe() {
-        transcribeToken += 1
+    /// v2.0.101：取消本次转写（输入框回到进入语音模式前的内容）
+    func cancelTranscribe() {
+        // v3.9.3：必须作废"正在准备中"的启动 —— 本按钮在准备期（模型下载）就在屏幕上，
+        // 原来只置 transcribing=false，几十秒后仍会进入语音模式（用户点 × 毫无效果）
+        voiceStartToken += 1
         transcribing = false
+        Task { await liveSpeech.cancel() }
     }
 
     /// v2.0.96：语音转文字模式开关（长按发送按钮进入，点按钮/空白退出）
-    /// v2.0.100：进入时震动反馈（UIImpactFeedbackGenerator medium）
+    /// v2.0.100：进入时震动反馈
     /// v2.0.106：长按输入框进入同款路径
     /// v2.0.107：键盘两场景——长按前键盘已开 → 保持；未开 → 收回（触摸聚焦弹的，语音模式不弹键盘）
     /// v2.0.107b：震动改 heavy + prepare（原 medium 无 prepare，首次 impact 常被系统丢弃/偏弱）
-    /// v3.1.4+：start() 改异步（音频会话后台配置），先显示语音 UI 再等录音就绪
+    /// v3.9.3：改设备端实时转写——首次使用可能要下载语音模型（isPreparing，UI 显示"语音转换中…"）
     func toggleVoiceMode(keyboardWasUp: Bool = false) {
-        // v3.0.4：云端模式无后端 ASR → 屏蔽语音转文字入口（双重保护，避免误入）
-        guard !CloudConfig.shared.isCloudMode else { return }
         if voiceMode {
             exitVoiceMode()
-        } else {
-            // v3.1.4+：start() 现在同步返回 true（UI 立即切换），音频会话在后台配置
-            // 录音实际就绪需要短暂时间，但 UI 反馈是即时的
-            let started = voiceRecorder.start()
-            if started {
-                let gen = UIImpactFeedbackGenerator(style: .heavy)
-                gen.prepare()
-                gen.impactOccurred()   // 长按激活震动反馈
-                if !keyboardWasUp {
-                    inputFocus = false   // 键盘原本未开 → 收回触摸聚焦弹起的键盘（语音模式不弹键盘）
-                    // v2.0.108c：FocusState 在触摸聚焦动画中设置可能被系统覆盖（iOS27）——
-                    // 延迟 60ms 用 UIKit 强制 resignFirstResponder 兜底，确保键盘收回
-                    Task {
-                        try? await Task.sleep(for: .seconds(0.06))
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                        to: nil, from: nil, for: nil)
-                    }
-                }
-                withAnimation(.easeOut(duration: 0.2)) { voiceMode = true }
-            } else {
-                // v3.0.19 review fix #2：麦克风失败 → 重置语音指令标志（防残留劫持下次转文字）
-                voiceAuthFailed = true   // 麦克风权限被拒
+            return
+        }
+        voiceStartToken += 1
+        let token = voiceStartToken
+        Task {
+            // 实时文本回填：进入前输入框的内容作为基线，识别的字接在后面
+            // v4.0.103 待做池 #5：中间结果也走写入口（同文件另一处直写已改 —— 见 exitVoiceMode 注释）
+            liveSpeech.onTextChange = { text in setInputText(text) }
+            // 运行期错误（结果流中断等）：收起语音 UI + 弹窗说明，别让用户卡在"录音中"
+            liveSpeech.onError = { message in
+                voiceMode = false
+                transcribing = false
+                voiceError = message
             }
+            let started = await liveSpeech.start(baseline: inputText)
+            voiceDiag = liveSpeech.diagnostics
+            // 准备期间用户已取消（代次变了）→ 把这次启动作废收干净，别进入语音模式
+            guard token == voiceStartToken else {
+                await liveSpeech.cancel()
+                NSLog("[VOICE] 启动被取消（准备期间用户已退出）")
+                return
+            }
+            guard started else {
+                if liveSpeech.needsPermission {
+                    voiceAuthFailed = true
+                } else {
+                    voiceError = liveSpeech.lastError ?? "语音识别启动失败"
+                }
+                NSLog("[VOICE] start failed: \(voiceDiag)")
+                return
+            }
+
+            Haptics.prepareHeavy()   // 长按激活：先蓄力再震（v4.0.9 收编，受总开关管辖）
+            if !keyboardWasUp {
+                inputFocus = false   // 键盘原本未开 → 收回触摸聚焦弹起的键盘（语音模式不弹键盘）
+                // v2.0.108c：FocusState 在触摸聚焦动画中设置可能被系统覆盖（iOS27）——
+                // 延迟 60ms 用 UIKit 强制 resignFirstResponder 兜底，确保键盘收回
+                Task {
+                    try? await Task.sleep(for: .seconds(0.06))
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                    to: nil, from: nil, for: nil)
+                }
+            }
+            withAnimation(Motion.snap) { voiceMode = true }
         }
     }
 }

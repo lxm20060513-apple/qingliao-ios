@@ -1,25 +1,105 @@
 import SwiftUI
+import Observation
+
+/// v4.0.166：看板栏目拖动会话（@Observable）。
+/// 为什么不用 View 的 @State：拖动时 offsetY 每帧变一次，@State 会让**整页 body**（12 张玻璃卡）
+/// 每帧重算。搬进独立对象后，`.offset(y: s.card == card ? s.offsetY : 0)` 的三元短路让
+/// **只有被拖那张卡**依赖 offsetY，其余卡每帧零重算（card 变化时各失效一次，属必要）。
+@MainActor
+@Observable
+final class DashboardDragSession {
+    var card: BoardCard?
+    var offsetY: CGFloat = 0
+}
 
 // MARK: - 看板页（智能家居 2x3 可控制 + NAS 2x3 + 磁盘弹出式）
 
+// v3.9.25：新增 weather（天气弹窗）——注意 switch 穷尽性由 ql.py ios check 把关
+// v3.9.46：新增 lock/temps/doorbell/cpu/memory 五张详情弹窗（用户点名"卡片点击要看细节"）
+//         + alarmArmAsk（布防/撤防确认）走 confirmationDialog，不占 sheet 通道
+// v3.9.54：CPU / 内存两张详情弹窗**删除**（用户：「去掉CPU和内存卡片的弹窗，只显示卡片，
+//         点击不再弹窗」）——enum 少两个 case，下面的 `.sheet(item:)` switch 同步少两个分支。
+//         ⚠️ 新增/删除 case 时两处一起改，穷尽性才会被 CI 那道检查抓住。
 enum DashboardSheet: String, Identifiable {
-    case lights, climate, service, serviceHermes, disks, docker
+    // v4.0.109：connectorPanel（连接器面板）随看板「连接器」栏目一起退役，见下方退役说明。
+    case lights, climate, service, serviceHermes, disks, docker, weather
+    case lock, temps, doorbell
     var id: String { rawValue }
 }
 
 struct DashboardView: View {
+    // v3.4.26：看板是否激活（DockTabView 直传 selected == .dashboard）——替代 Leave/Refresh 通知
+    // 激活才跑 30s 轮询/切回立即刷新；去通知隐式耦合，生命周期收进自身
+    var isActive: Bool = true
     @Environment(AuthStore.self) private var auth
     @Environment(\.colorScheme) private var scheme   // v3.0.9：背景毛玻璃化深浅适配
+    // v3.4.28：横屏限宽
+    @Environment(\.horizontalSizeClass) private var hSizeBoard
 
     @State private var nas = NASStatus()
+    /// v4.0.163（iOS 27 P1）：页头滚动收窄（同工作台 / 生活页，滚动几何在 body 里驱动）。
+    @State private var headerCompact = false
     // v3.0.36：模型使用量栏（/api/nas/providers-usage）
     @State private var providerUsages: [ProviderUsage] = []
     @State private var usageError = ""
+    // v3.9.82：token 用量卡（今日/本月，单位 M；后端读 Hermes state.db 的真实用量）
+    @State private var tokenUsage: TokenUsage?
+    @State private var tokenUsageError = ""
+    // v3.4.2b：模型使用量卡隐藏集合——长按单卡只隐藏该 provider（逗号分隔 id 持久化）
+    @AppStorage("dashboard_hidden_usage_providers") private var hiddenUsageRaw = ""
+    @State private var showUsageRestore = false
+    /// v4.0.76：「恢复已隐藏模型服务」锚定菜单——空态提示条的全局 frame
+    @State private var usageRestoreAnchor: CGRect = .zero
+
+    private var hiddenUsageProviders: Set<String> {
+        Set(hiddenUsageRaw.split(separator: ",").map(String.init))
+    }
+    private func hideUsageProvider(_ id: String) {
+        var s = hiddenUsageProviders
+        s.insert(id)
+        hiddenUsageRaw = s.sorted().joined(separator: ",")
+    }
+    private func unhideUsageProvider(_ id: String) {
+        var s = hiddenUsageProviders
+        s.remove(id)
+        hiddenUsageRaw = s.sorted().joined(separator: ",")
+    }
+    // v3.9.40（#15）：看板栏目卡片自定义——顺序与显隐各自持久化（逗号分隔 BoardCard.rawValue）
+    // v4.0.20：键字面量收进 BoardCardStore（单一真源），长按拖拽与编辑器共用同一对键。
+    @AppStorage(BoardCardStore.orderKey) private var cardOrderRaw = ""
+    @AppStorage(BoardCardStore.hiddenKey) private var hiddenCardsRaw = ""
+    @State private var showCardEditor = false
+    // v4.0.20：长按拖动排序的在途状态（落位几何全在 BoardCardOrder，这里只存 UI 状态）
+    // v4.0.166：拖动状态搬进 @Observable（见 DashboardDragSession 注释）
+    @State private var dragSession = DashboardDragSession()
+    @State private var sectionHeights: [BoardCard: CGFloat] = [:]   // 各栏目实测高度（落位几何要用）
+
+    /// 完整顺序（含被隐藏的栏目）。归一化口径收在 BoardCardOrder.resolve（真值表直接编它）。
+    /// SR13：去重——旧版本的编辑器把隐藏项重复写进了 dashboard_card_order，
+    /// 这些脏值会一直流到这里 → 看板同一张卡片渲染两遍。parse 就地清掉，老数据自愈。
+    private var orderedCards: [BoardCard] {
+        BoardCardOrder.resolve(order: cardOrderRaw)
+    }
+    private var hiddenCards: Set<BoardCard> {
+        Set(BoardCardOrder.parse(hiddenCardsRaw))   // v4.0.20：收进单一真源，别在视图里再写一份 parse
+    }
+    private var visibleCards: [BoardCard] {
+        let h = hiddenCards
+        return orderedCards.filter { !h.contains($0) }
+    }
     @State private var haEntities: [HAEntity] = []
     @State private var router = RouterStatus()
-    @State private var scrollPos = ScrollPosition()
+    /// v3.9.41（SR36）：Clash 起停的在途闸门。原先放在 `RouterStatus.busy` 里，
+    /// 而 loadRouter() 每轮整体替换 `router`（parse 出来的 busy 恒 false）→ 闸门被并发刷新解掉。
+    @State private var clashBusy = false
+    /// v3.9.41（SR39）：refresh() 的在途闸门（见该方法内注释）
+    @State private var refreshing = false
+    @State private var scrollPos = ScrollPosition()   // v4.0.86 滑动优化后已无消费者，见 applyDashboardScrollChrome 注释；暂留声明防外部引用（grep 无外部引用后可删）
 
     @State private var activeSheet: DashboardSheet?
+    // v3.9.25：天气弹窗是否真的开过 —— 关灯/空调/磁盘/docker 弹窗时不该顺带重取天气
+    @State private var weatherSheetShown = false
+    @Namespace private var sheetZoomNS   // v3.9.0：看板卡片 → 详情弹窗 的 zoom 转场
     // v2.0.72：Docker 容器数量（看板卡片状态）
     @State private var dockerContainerCount = 0
     @State private var sceneRunning = false   // v2.0.102：场景执行防抖
@@ -27,6 +107,11 @@ struct DashboardView: View {
     @State private var scenes: [SceneItem] = []
     // v2.0.104：定时自动化（AI 生成"X分钟后执行Y"，到点自动执行后消失）
     @State private var automations: [AutomationItem] = []
+    /// v3.9.41（SR38）：取消自动化的失败回执（原先 DELETE 返回值整个丢弃）
+    @State private var automationError = ""
+    // v3.9.21：自动规则（条件触发；规则本体在后端 rules_engine 求值）
+    @State private var rules: [RuleItem] = []
+    @State private var pendingRuleDelete: RuleItem?
     // v2.0.113：场景执行确认（含危险动作时弹窗防误触）
     @State private var confirmSceneRun: SceneItem?
     @State private var sceneResult = ""
@@ -42,341 +127,583 @@ struct DashboardView: View {
     @State private var diagnosing = false
     // v3.0.74：钉一钉
     @State private var pinStore = PinStore.shared
+    // v3.9.46：安防卡点击布防/撤防。confirmArmTarget 走 confirmationDialog（危险动作既有方言，
+    // 同「执行场景」「停止服务」）；alarmBusy 是下发在途闸门；alarmError 是失败回执。
+    @State private var confirmArmTarget: Bool?
+    /// v4.0.102：安防卡的全局 frame —— 布防/撤防确认从**这张卡的位置**长出
+    /// （原走 confirmationDialog，iPhone 上系统固定从屏幕底部升起，用户 2026-10-12 报「没跟着卡片位置弹出」）
+    @State private var armAnchor: CGRect = .zero
+    /// v4.0.102：场景卡的全局 frame（按场景 id 存）—— 危险场景确认从**被点那张卡**的位置长出
+    @State private var sceneFrames: [String: CGRect] = [:]
+    /// v4.0.102：token 用量卡长按重置的确认 —— 锚点卡 frame + 是否在弹（浮层见 dashboardAnchorMenuLayer）
+    @State private var usageResetAnchor: CGRect = .zero
+    @State private var showUsageResetConfirm = false
+    @State private var alarmBusy = false
+    @State private var alarmError = ""
 
     var body: some View {
         VStack(spacing: 0) {
-            // v2.0.87u：右上角天气（小图标 + 温度）
-            PageHeader(title: "看板", subtitle: "智能家居 · NAS 状态",
-                       trailing: AnyView(WeatherBadge(temp: weatherTemp, code: weatherCode, city: weatherCity)))
             ScrollView {
                 // v2.0.133f：VStack → LazyVStack——TabView 切页动画期间看板全量卡片一次性布局是切页卡顿主因，
                 // 懒加载后只渲染可见卡片（与 v2.0.132 ChatView 消息列表同款方案；看板无批量移除路径，安全）
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    // v2.0.116：智能建议（基于天气/NAS/设备状态，Agent 生成）
-                    // v2.0.118：门锁卡同风格（普通圆角卡背景）+ 标题左上 + 内容靠左 + 重新生成右上
-                    sectionTitle("智能建议")
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("今日建议")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if !smartSuggestion.isEmpty {
-                                Button {
-                                    Task { await loadSmartSuggestion() }
-                                } label: {
-                                    Label("重新生成", systemImage: "arrow.clockwise")
-                                        .font(.system(size: 10))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
-                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Color.accentColor)
-                            }
-                        }
-                        if smartLoading {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("正在分析家庭状态…")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if !smartSuggestion.isEmpty {
-                            Text(smartSuggestion)
-                                .font(.system(size: 13))
-                                .lineSpacing(3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        } else {
-                            Button {
-                                Task { await loadSmartSuggestion() }
-                            } label: {
-                                Text("生成智能建议")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 6)
-                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.accentColor)
-                        }
+                LazyVStack(alignment: .leading, spacing: BoardCardOrder.sectionSpacing) {
+                    // v3.9.40（#15）：10 个栏目由写死顺序改为按用户自定义顺序渲染（可隐藏）
+                    // v4.0.20：每个栏目量高（列高不等 → 落位几何必须喂实测高度）+ 拖动中的
+                    //          位移/放大/阴影反馈。
+                    // ⚠️ onGeometryChange 必须排在 .offset 之前 —— 它量的是栏目**自然高度**，
+                    //    拖动位移不该污染高度（否则落位会拿自己算自己）。
+                    ForEach(visibleCards) { card in
+                        boardBlock(card)
+                            // v4.0.50：量高→位移→放大→阴影→层级 5 条链折成具名组（见本文件末 applyDashboardCardChrome）
+                            .modifier(DashboardCardChrome(host: self, card: card))
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
-                    )
-
-                    sectionTitle("智能家居")
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        DeviceCard(name: "开关", icon: "lightbulb.fill", value: haLights, sub: "\(lightsOn) 盏开启 · 点击控制", status: lightsOn > 0 ? .on : .off)
-                            .onTapGesture { activeSheet = .lights }
-                        DeviceCard(name: "空调", icon: "air.conditioner.horizontal", value: haClimate, sub: "\(climateOn) 台运行中 · 点击控制", status: climateOn > 0 ? .on : .off)
-                            .onTapGesture { activeSheet = .climate }
-                        DeviceCard(name: "门锁", icon: "lock.fill", value: haLockBattery, sub: "智能门锁", status: .on)
-                        DeviceCard(name: "猫眼", icon: "video.fill", value: haDoorbellBattery, sub: haDoorbellOnline ? "在线" : "离线", status: haDoorbellOnline ? .on : .off)
-                        DeviceCard(name: "安防", icon: "shield.fill", value: haAlarm, sub: haAlarmArmed ? "已布防" : "未布防", status: haAlarmArmed ? .on : .warn)
-                        DeviceCard(name: "温度", icon: "thermometer", value: haTemp, sub: "室内温度", status: .on)
-                    }
-
-                    // v2.0.96：场景（AI 对话生成动作组，点一下逐条执行）
-                    // v2.0.96b：改「智慧场景」标题 + HomeKit 卡片风格（对齐 DeviceCard）
-                    // v2.0.96c：空态可点击刷新（TabView 切 tab 不触发 onAppear 的 iOS 版本差异兜底）
-                    sectionTitle("智慧场景")
-                    if scenes.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bolt.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                            Text("暂无场景")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Button("刷新") { Task { await refresh() } }
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .dashboardCard(cornerRadius: 10)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(scenes) { s in
-                                DeviceCard(name: s.name,
-                                           icon: "bolt.fill",
-                                           value: "\(s.actionCount) 个动作",
-                                           sub: "点击执行 · 长按删除",
-                                           status: .on)
-                                    .onTapGesture { runScene(s) }
-                                    .contextMenu {
-                                        Button(role: .destructive) {
-                                            deleteScene(s)
-                                        } label: {
-                                            Label("删除场景", systemImage: "trash")
-                                        }
-                                    }
-                            }
-                        }
-                    }
-
-                    // v2.0.104：自动化（AI 生成"X分钟后执行Y"，倒计时到点自动执行后消失）
-                    sectionTitle("自动化")
-                    if automations.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "timer")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                            Text("暂无自动化")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Button("刷新") { Task { await refresh() } }
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .dashboardCard(cornerRadius: 10)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(automations) { a in
-                                // TimelineView 每秒驱动倒计时刷新
-                                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                                    // v2.0.104b：runAt 在未来，timeIntervalSince(a.runAt) 是负值——
-                                    // 修正为 runAt.timeIntervalSince(now) 得剩余正秒数（原实现倒计时反向递增）
-                                    let remain = max(Int(a.runAt.timeIntervalSince(ctx.date)), 0)
-                                    DeviceCard(name: a.name,
-                                               icon: "timer",
-                                               value: remainText(remain),
-                                               sub: "到点自动执行 · 长按取消",
-                                               status: .on)
-                                        .opacity(remain <= 0 ? 0.35 : 1)
-                                }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        cancelAutomation(a)
-                                    } label: {
-                                        Label("取消自动化", systemImage: "xmark.circle")
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    sectionTitle("NAS 面板")
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        MeterCard(name: "CPU", icon: "cpu.fill", value: nas.cpuText, sub: nil, ratio: nas.cpu / 100.0, color: .blue)
-                        MeterCard(name: "内存", icon: "memorychip.fill", value: nas.memUsedText, sub: "/ \(nas.memTotalText)", ratio: nas.memPct, color: .green)
-                        MeterCard(name: "磁盘", icon: "internaldrive.fill", value: nas.maxDiskPctText, sub: "\\(nas.disks.filter { $0.isSystem }.count) 系统盘 · \\(nas.disks.filter { !$0.isSystem }.count) 数据卷 · 点击查看", ratio: nas.maxDiskPct / 100.0, color: .orange)
-                            .onTapGesture { activeSheet = .disks }
-                        ServiceCard(name: "轻聊后端", icon: "server.rack", running: nas.qingliaoAlive, detail: nas.qingliaoMemText)
-                            .onTapGesture { activeSheet = .service }
-                        ServiceCard(name: "Hermes 网关", icon: "sparkles", running: nas.hermesAlive, detail: nas.hermesMemText)
-                            .onTapGesture { activeSheet = .serviceHermes }
-                        // v2.0.72：Docker 管理卡片（点击弹部署弹窗）
-                        ServiceCard(name: "Docker", icon: "shippingbox.fill", running: dockerContainerCount > 0,
-                                    detail: dockerContainerCount > 0 ? "\(dockerContainerCount) 个容器 · 点击管理" : "暂无容器 · 点击部署")
-                            .onTapGesture { activeSheet = .docker }
-                        ServiceCard(name: "运行时间", icon: "clock.fill", running: true, detail: nas.uptime)
-                        // v2.0.86：硬件温度（CPU / NVMe）
-                        ServiceCard(name: "温度", icon: "thermometer", running: true, detail: hwDetail)
-                    }
-
-                    // v3.0.36：模型使用量（DeepSeek/StepFun 官方余额；无接口 provider 降级显示）
-                    sectionTitle("模型使用量")
-                    if usageError.isEmpty && providerUsages.isEmpty {
-                        Text("加载中…")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 6)
-                    } else if !usageError.isEmpty {
-                        Text(usageError)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 6)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(providerUsages) { u in
-                                UsageCard(usage: u)
-                            }
-                        }
-                    }
-
-                    // v3.0.18：设备一键体检（六维诊断：服务/磁盘/容器/负载/内存/温度）
-                    sectionTitle("设备体检")
-                    DiagnoseCard(items: diagnoseItems, level: diagnoseLevel, summary: diagnoseSummary,
-                                 error: diagnoseError, diagnosing: diagnosing) {
-                        Task { await runDiagnose() }
-                    }
-
-                    sectionTitle("路由器")
-                    RouterPanel(router: router,
-                                onStart: { clashAction("start") },
-                                onStop: { clashAction("stop") },
-                                onRefresh: { Task { await loadRouter() } })
-                        .onAppear { Task { await loadRouter() } }
-
-                    // v3.0.74：钉一钉（聊天消息钉到看板）——始终显示
-                    sectionTitle("钉一钉")
-                    if pinStore.pins.isEmpty {
-                        Text("长按聊天消息 → 钉一钉")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(.vertical, 8)
-                    } else {
-                        ForEach(pinStore.pins) { pin in
-                            PinCard(pin: pin) {
-                                pinStore.delete(pin)
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    pinStore.delete(pin)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
+                    cardEditorEntry
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Spacing.pageInset)
                 .padding(.bottom, 100)
+                // v3.4.28：横屏限宽居中
+                .frame(maxWidth: .infinity)
+                .frame(maxWidth: AdaptiveLayout.contentMaxWidth(hSizeBoard))
             }
-            .scrollPosition($scrollPos)
-            // v2.0.86h：Dock 滑动隐藏已删除（从未生效，手动开关替代）
-            .refreshable {
-                await refresh()
+            // v4.0.50 启动链折叠：ScrollView 上 10 条修饰器折成两个具名组。
+            // 滚动定位/下拉刷新/三张 sheet → DashboardScrollChrome；
+            // 三条 alert + 两条 confirmationDialog → DashboardDialogChrome。
+            // 视图树与语义逐条守恒，链在本文件末的 applyXxx 里解析。
+            // v4.0.62：滚边玻璃（`safeAreaBar`）推广 —— 页头从 VStack 第一行改挂在滚动视图上，
+            // 滚动时内容在页头下沿走系统级模糊/渐隐（同生活页 v4.0.61 试点形态，逐字同款）。
+            // 回退：删掉本块、在 VStack 第一行恢复 PageHeader(...) 即可。
+            // v4.0.163（iOS 27 P1）：滚动几何驱动页头收窄。
+            // 🚨 投影取 **三档 Int**，不是裸 offset 的 Bool：收窄会让页头变矮、滚动区 inset 跟着缩，
+            //    裸阈值会在「收起 → offset 回落 → 又展开」之间自激（滚动停下时标题来回跳）。
+            //    60 以上收、8 以下才放，中间 8~60 保持现状 —— 天然滞回，且只在跨档时写一次 @State。
+            .onScrollGeometryChange(for: Int.self) { geo in
+                let y = geo.contentOffset.y
+                return y > Glass27.compactEnterOffset ? 2 : (y < Glass27.compactExitOffset ? 0 : 1)
+            } action: { _, zone in
+                if zone == 2 { headerCompact = true } else if zone == 0 { headerCompact = false }
             }
-            .sheet(item: $activeSheet) { s in
-                switch s {
-                case .lights:
-                    HADeviceSheet(title: "客厅灯", domain: "light")
-                        .presentationDetents([.medium, .large])
-                case .climate:
-                    HADeviceSheet(title: "空调", domain: "climate")
-                        .presentationDetents([.medium, .large])
-                case .service:
-                    ServiceControlSheet(service: .qingliao)
-                        .presentationDetents([.medium])
-                case .serviceHermes:
-                    ServiceControlSheet(service: .hermes)
-                        .presentationDetents([.medium])
-                case .disks:
-                    DisksSheet(disks: nas.disks)
-                        .presentationDetents([.medium, .large])
-                case .docker:
-                    DockerSheet()
-                        .presentationDetents([.medium, .large])
-                }
+            .safeAreaBar(edge: .top) {
+                // v2.0.87u：右上角天气（小图标 + 温度）
+                // v3.9.25：本地模式此前点徽章**完全没反应**（纯展示），本次补入口 → 天气弹窗
+                PageHeader(title: "看板", subtitle: "智能家居 · NAS 状态",
+                           trailing: AnyView(
+                            Button {
+                                activeSheet = .weather
+                            } label: {
+                                WeatherBadge(temp: weatherTemp, code: weatherCode, city: weatherCity)
+                            }
+                            .buttonStyle(PressStyle(scale: 0.94))
+                            .matchedTransitionSource(id: DashboardSheet.weather.id, in: sheetZoomNS)   // v3.9.25：徽章 → 天气弹窗 zoom
+                            .accessibilityLabel("查看天气")
+                           ),
+                           compact: headerCompact)
             }
-            // v2.0.96：场景执行结果提示
-            .alert("场景执行结果", isPresented: $showSceneResult) {
-                Button("好的", role: .cancel) {}
-            } message: {
-                Text(sceneResult)
-            }
-            // v2.0.113：危险场景执行确认（布防/离家/断电类防误触）
-            .confirmationDialog("确认执行场景？",
-                                isPresented: Binding(get: { confirmSceneRun != nil },
-                                                     set: { if !$0 { confirmSceneRun = nil } }),
-                                titleVisibility: .visible) {
-                Button("执行") {
-                    if let s = confirmSceneRun {
-                        executeScene(s)
-                    }
+            .modifier(DashboardScrollChrome(host: self))
+            .modifier(DashboardDialogChrome(host: self))
+        }
+        // v4.0.71：页底接主题环境渐变（与聊天/会话/生活/设置四页同源同法）——
+        //   看板是唯一没接页底的 tab（`EnvironmentGlowLayers` 此前全仓 6 处都不含 Dashboard），
+        //   用户 2026-10-07 真机反馈「各个 tab 的渐变背景渲染还有问题」。
+        //   纯视觉层：垫在整页最底层，卡片/毛玻璃透出彩底；不改布局、不拦手势。
+        .background(EnvironmentGlowLayers(scheme: scheme))
+        // 🚨 v4.0.77：锚定菜单浮层挂**整页最外层**（原挂在「已隐藏 N 个模型服务」行上，层序被后续卡片盖住）。
+        .overlay { dashboardAnchorMenuLayer }
+        // v2.0.96b：切回看板立即刷新（对话里生成场景后看板即时联动）
+        // v2.0.102：单一刷新入口（.task 首刷+轮询）——修并发双刷/旧响应覆盖
+        // v3.4.26：通知 → isActive 参数直传生命周期驱动——
+        //   DockTabView 传 selected==.dashboard；task(id:) 激活即启：首刷全套 → 30s 轮询；
+        //   离开 = task 取消（sleep 中断）→ 隐藏页零轮询不抢帧；切回 = task 重启自动首刷（等效原 Refresh 通知）
+        .task(id: isActive) {
+            await dashboardTask()
+        }
+    }
+
+    // MARK: - v4.0.77 锚定菜单浮层（挂整页最外层）
+
+    /// 恢复已隐藏模型服务 → 锚定浮层（从「已隐藏 N 个模型服务」条处弹出、点空白收回）。
+    /// 由 body 最外层的 `.overlay` 挂载（不能挂在被点那一行上 —— 层序会被后面的卡片盖住）。
+    @ViewBuilder
+    private var dashboardAnchorMenuLayer: some View {
+        if showUsageRestore {
+            AnchorMenuOverlay(
+                anchorFrame: usageRestoreAnchor,
+                items: Array(hiddenUsageProviders).sorted().map { p in
+                    AnchorMenuItem(id: p, title: p, icon: "eye", color: .blue)
+                } + [AnchorMenuItem(id: "__all", title: "恢复全部", icon: "arrow.counterclockwise", color: .orange)],
+                title: "恢复已隐藏的模型服务",
+                onPick: { item in
+                    showUsageRestore = false
+                    if item.id == "__all" { hiddenUsageRaw = "" }
+                    else { unhideUsageProvider(item.id) }
+                },
+                onClose: { showUsageRestore = false }
+            )
+        }
+
+        // v4.0.102：安防卡布防/撤防确认 —— 锚到**安防卡**（原走 confirmationDialog，iPhone 上
+        // 系统固定从屏幕底部升起，锚不到卡片；用户 2026-10-12 报「撤防卡片的弹窗没跟着卡片位置弹出」）。
+        // 后果说明由浮层的 message 档承载；「取消」= 点空白也能收回（浮层自身行为）。
+        if confirmArmTarget != nil {
+            AnchorMenuOverlay(
+                anchorFrame: armAnchor,
+                items: [
+                    AnchorMenuItem(id: "arm",
+                                   title: confirmArmTarget == true ? "确认布防" : "确认撤防",
+                                   icon: confirmArmTarget == true ? "shield.lefthalf.filled" : "shield.slash",
+                                   color: confirmArmTarget == true ? .green : .red,
+                                   destructive: confirmArmTarget != true),
+                    AnchorMenuItem(id: "cancel", title: "取消", icon: "xmark", color: .gray),
+                ],
+                title: "确认变更安防状态？",
+                message: armDialogMessage,
+                onPick: { item in
+                    let target = confirmArmTarget
+                    confirmArmTarget = nil
+                    if item.id == "arm", let t = target { applyArm(t) }
+                },
+                onClose: { confirmArmTarget = nil }
+            )
+        }
+
+        // v4.0.102：危险场景执行确认 —— 锚到**被点那张场景卡**（锚点按 id 取，见 sceneFrames）
+        if let s = confirmSceneRun {
+            AnchorMenuOverlay(
+                anchorFrame: sceneFrames[s.id] ?? .zero,
+                items: [
+                    AnchorMenuItem(id: "run", title: "执行", icon: "play.fill", color: .orange),
+                    AnchorMenuItem(id: "cancel", title: "取消", icon: "xmark", color: .gray),
+                ],
+                title: "确认执行场景？",
+                message: "场景「\(s.name)」包含安全相关动作（布防/离家/断电），执行后可能改变家庭安防状态。",
+                onPick: { item in
                     confirmSceneRun = nil
+                    if item.id == "run" { executeScene(s) }
+                },
+                onClose: { confirmSceneRun = nil }
+            )
+        }
+
+        // v4.0.102：token 用量卡长按 → 重置确认 —— 锚到**那张用量卡**（原 confirmationDialog 从底部升起）
+        if showUsageResetConfirm {
+            AnchorMenuOverlay(
+                anchorFrame: usageResetAnchor,
+                items: [
+                    AnchorMenuItem(id: "reset", title: "重置统计", icon: "arrow.counterclockwise",
+                                   color: .red, destructive: true),
+                    AnchorMenuItem(id: "cancel", title: "取消", icon: "xmark", color: .gray),
+                ],
+                title: "重置 token 用量统计？",
+                message: "从现在起重新累计，今日/本月旧账清零。",
+                onPick: { item in
+                    showUsageResetConfirm = false
+                    if item.id == "reset" { Task { await resetTokenUsage() } }
+                },
+                onClose: { showUsageResetConfirm = false }
+            )
+        }
+    }
+
+    // MARK: - v3.10.x 看板分区（巨型 body 拆分）
+    //
+    // 由头：此 body 单块 424 行，是本仓已踩过两次的「Unable to type-check this
+    // expression in reasonable time」高危形态（一次漏检 = 20 分钟 CI 循环）。
+    // 这里把每个栏目原样搬成独立 @ViewBuilder 属性 —— **纯搬运**：视图顺序、层级、
+    // 条件分支、闭包、修饰符逐字未变，渲染结果与拆分前一致，只为把类型检查表达式打小。
+
+    /// 智能建议
+    @ViewBuilder
+    private var smartSuggestionBlock: some View {
+        // v2.0.116：智能建议（基于天气/NAS/设备状态，Agent 生成）
+        // v2.0.118：门锁卡同风格（普通圆角卡背景）+ 标题左上 + 内容靠左 + 重新生成右上
+        sectionTitle("智能建议", card: .suggestion)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("今日建议")
+                    .font(.system(size: Typography.subhead, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !smartSuggestion.isEmpty {
+                    Button {
+                        Task { await loadSmartSuggestion() }
+                    } label: {
+                        // v3.9.4：只留文字 + 胶囊（去图标）
+                        Text("重新生成")
+                            .font(.system(size: Typography.tiny))
+                            .padding(.horizontal, Spacing.lg)
+                            .padding(.vertical, Spacing.xs)
+                            .glassPillStroke()
+                    }
+                    .buttonStyle(PressStyle())   // v3.4.29：统一按压反馈
+                    .foregroundStyle(Color.accentColor)
                 }
-                Button("取消", role: .cancel) { confirmSceneRun = nil }
-            } message: {
-                Text("场景「\(confirmSceneRun?.name ?? "")」包含安全相关动作（布防/离家/断电），执行后可能改变家庭安防状态。")
+            }
+            if smartLoading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在分析家庭状态…")
+                        .font(.system(size: Typography.subhead))
+                        .foregroundStyle(.secondary)
+                }
+            } else if !smartSuggestion.isEmpty {
+                Text(smartSuggestion)
+                    .font(.system(size: Typography.subhead))
+                    .lineSpacing(LineSpacing.compact)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Button {
+                    Task { await loadSmartSuggestion() }
+                } label: {
+                    Text("生成智能建议")
+                        .font(.system(size: Typography.subhead, weight: .medium))
+                        .padding(.horizontal, Spacing.xxl)
+                        .padding(.vertical, Spacing.sm)
+                        .glassPillStroke()
+                }
+                .buttonStyle(PressStyle())   // v3.4.29：统一按压反馈
+                .foregroundStyle(Color.accentColor)
             }
         }
-        // v2.0.96b：切回看板立即刷新（对话里生成场景后看板即时联动；TabView 切回触发 onAppear）
-        // v2.0.102：单一刷新入口（onAppear 首刷+切回刷），.task 只跑 30s 轮询——修并发双刷/旧响应覆盖
-        // v2.0.102c：onReceive 通知刷新（iOS 27 切 tab 不触发 onAppear 的兜底，DockTabView 切回时发通知）
-        .onReceive(NotificationCenter.default.publisher(for: .qingliaoDashboardRefresh)) { _ in
-            // v2.0.133f：回到看板 → 恢复轮询 + 立即刷新
-            isDashboardVisible = true
-            Task {
-                await refresh()
-                await loadDockerCount()
-                await loadWeatherWithCity()
+        .padding(Spacing.xl)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // v3.8.1：本来手写 background+描边、圆角 12 → 改用统一卡片样式（16），与看板/生活其它卡片对齐
+        .pastelCard(cornerRadius: Radius.hero)
+    }
+
+    /// 智能家居设备栅格
+    @ViewBuilder
+    private var homeDevicesBlock: some View {
+        sectionTitle("智能家居", card: .home)
+    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+            DeviceCard(name: "开关", icon: "lightbulb.fill", value: haLights, sub: "\(lightsOn) 盏开启 · 点击控制", status: lightsOn > 0 ? .on : .off)
+                .tapButton { activeSheet = .lights }
+                .matchedTransitionSource(id: DashboardSheet.lights.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+            DeviceCard(name: "空调", icon: "air.conditioner.horizontal", value: haClimate, sub: "\(climateOn) 台运行中 · 点击控制", status: climateOn > 0 ? .on : .off)
+                .tapButton { activeSheet = .climate }
+                .matchedTransitionSource(id: DashboardSheet.climate.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+            // v3.9.46：门锁/猫眼/温度三张只读卡接上详情弹窗；安防卡接上布防/撤防
+            // （sub 文案同时当"可点"的提示，样式与既有 灯/空调 卡一致：tapButton + zoom 转场）
+            DeviceCard(name: "门锁", icon: "lock.fill", value: haLockBattery,
+                       sub: "点击看锁体状态", status: .on)
+                .tapButton { activeSheet = .lock }
+                .matchedTransitionSource(id: DashboardSheet.lock.id, in: sheetZoomNS)
+            DeviceCard(name: "猫眼", icon: "video.fill", value: haDoorbellBattery,
+                       sub: (haDoorbellOnline ? "在线" : "离线") + " · 点击详情",
+                       status: haDoorbellOnline ? .on : .off)
+                .tapButton { activeSheet = .doorbell }
+                .matchedTransitionSource(id: DashboardSheet.doorbell.id, in: sheetZoomNS)
+            DeviceCard(name: "安防", icon: "shield.fill", value: haAlarm,
+                       sub: alarmSub, status: haAlarmArmed ? .on : .warn)
+                .tapButton { requestArm(!haAlarmArmed) }
+                // v4.0.102：锚点采集 —— 布防/撤防确认浮层从**这张卡**的位置长出（见 dashboardAnchorMenuLayer）
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    armAnchor = $0
+                }
+            DeviceCard(name: "温度", icon: "thermometer", value: haTemp,
+                       sub: "室内温度 · 点击看各房间", status: .on)
+                .tapButton { activeSheet = .temps }
+                .matchedTransitionSource(id: DashboardSheet.temps.id, in: sheetZoomNS)
+        }
+    }
+
+    /// 智慧场景
+    @ViewBuilder
+    private var scenesBlock: some View {
+        // v2.0.96：场景（AI 对话生成动作组，点一下逐条执行）
+        // v2.0.96b：改「智慧场景」标题 + HomeKit 卡片风格（对齐 DeviceCard）
+        // v2.0.96c：空态可点击刷新（TabView 切 tab 不触发 onAppear 的 iOS 版本差异兜底）
+        sectionTitle("智慧场景", card: .scenes)
+        if scenes.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: Typography.caption))
+                    .foregroundStyle(.tertiary)
+                Text("暂无场景")
+                    .font(.system(size: Typography.subhead))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    // v3.9.4：刷新统一为「文字 + 胶囊」（去图标）
+                    Text("刷新")
+                        .font(.system(size: Typography.caption, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, Spacing.lg)
+                        .padding(.vertical, Spacing.xs)
+                        .glassPillStroke()
+                }
+                .buttonStyle(PressStyle())
+            }
+            .padding(.horizontal, Spacing.xl)
+            .padding(.vertical, Spacing.md)
+            .pastelCard(cornerRadius: Radius.hero)   // v4.0.120：看板页卡统一淡彩卡 + 圆角 22
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(scenes) { s in
+                    DeviceCard(name: s.name,
+                               icon: "bolt.fill",
+                               value: "\(s.actionCount) 个动作",
+                               sub: "点击执行 · 长按删除",
+                               status: .on)
+                        .tapButton { runScene(s) }
+                        // v4.0.102：锚点采集 —— 危险场景的确认浮层从**被点那张卡**的位置长出。
+                        // 用字典按 id 存：ForEach 里每张卡都在刷 onGeometryChange，单变量只会留最后布局的那张。
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                            sceneFrames[s.id] = rect
+                        }
+                        // v4.0.105：系统 .contextMenu → 全局同款锚定胶囊菜单（微缩抬起 + 轻纱模糊变暗 + 弹簧错峰）
+                        .anchorLongPressMenu(items: sceneCardMenuList(), title: "场景") { item in
+                            switch item.id {
+                            case "delete":
+                                deleteScene(s)
+                            default:
+                                break
+                            }
+                        }
+                }
             }
         }
-        // v2.0.133f：离开看板 → 暂停 30s 轮询（隐藏页刷新抢帧，切页卡顿源之一）
-        .onReceive(NotificationCenter.default.publisher(for: .qingliaoDashboardLeave)) { _ in
-            isDashboardVisible = false
-        }
-        .onAppear {
-            isDashboardVisible = true
-            Task {
-                await refresh()
-                await loadDockerCount()      // v2.0.102：切回也刷 Docker 数（部署后返回看板即时更新）
-                await loadWeatherWithCity()  // v2.0.102：切回也刷天气（设置页改城市后即时生效）
+    }
+
+    /// 自动化
+    @ViewBuilder
+    private var automationsBlock: some View {
+        // v2.0.104：自动化（AI 生成"X分钟后执行Y"，倒计时到点自动执行后消失）
+        sectionTitle("自动化", card: .automations)
+        if automations.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "timer")
+                    .font(.system(size: Typography.caption))
+                    .foregroundStyle(.tertiary)
+                Text("暂无自动化")
+                    .font(.system(size: Typography.subhead))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    // v3.9.4：刷新统一为「文字 + 胶囊」（去图标）
+                    Text("刷新")
+                        .font(.system(size: Typography.caption, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, Spacing.lg)
+                        .padding(.vertical, Spacing.xs)
+                        .glassPillStroke()
+                }
+                .buttonStyle(PressStyle())
+            }
+            .padding(.horizontal, Spacing.xl)
+            .padding(.vertical, Spacing.md)
+            .pastelCard(cornerRadius: Radius.hero)   // v4.0.120：看板页卡统一淡彩卡 + 圆角 22
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(automations) { a in
+                    // TimelineView 每秒驱动倒计时刷新
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        // v2.0.104b：runAt 在未来，timeIntervalSince(a.runAt) 是负值——
+                        // 修正为 runAt.timeIntervalSince(now) 得剩余正秒数（原实现倒计时反向递增）
+                        let remain = max(Int(a.runAt.timeIntervalSince(ctx.date)), 0)
+                        DeviceCard(name: a.name,
+                                   icon: "timer",
+                                   value: remainText(remain),
+                                   sub: "到点自动执行 · 长按取消",
+                                   status: .on)
+                            .opacity(remain <= 0 ? 0.35 : 1)
+                    }
+                    // v4.0.105：系统 .contextMenu → 全局同款锚定胶囊菜单（微缩抬起 + 轻纱模糊变暗 + 弹簧错峰）
+                    .anchorLongPressMenu(items: automationCardMenuList(), title: "自动化") { item in
+                        switch item.id {
+                        case "cancel":
+                            cancelAutomation(a)
+                        default:
+                            break
+                        }
+                    }
+                }
             }
         }
-        .task {
-            // v2.0.86：硬件温度（CPU / NVMe）首屏加载
-            await loadHw()
-            // v3.0.74：从 NAS 加载钉一钉数据
-            await pinStore.loadFromServer()
-            // 30s 自动刷新（v2.0.87c：10→30s，省电省流量，看板数据变化不敏感）
-            // v2.0.133f：仅看板可见时刷——隐藏页轮询会抢 TabView 切页动画帧
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
-                guard isDashboardVisible else { continue }
-                await refresh()
-                await loadHw()
+        // v3.9.41（SR38）：取消失败的可见回执
+        if !automationError.isEmpty {
+            Text("⚠️ \(automationError)")
+                .font(.system(size: Typography.caption))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, Spacing.xl)
+                .padding(.top, Spacing.xs)
+        }
+    }
+
+    /// 自动规则
+    @ViewBuilder
+    private var rulesBlock: some View {
+        // v3.9.21：自动规则（条件触发）——规则本体在后端 rules_engine：时间窗/HA 实体/上报事件
+        // 命中且过冷却才执行；App 只负责列出、开关、删除（新建走对话/快捷指令，不在 App 里堆表单）
+        if !rules.isEmpty {
+            sectionTitle("自动规则", card: .rules)
+            VStack(spacing: 10) {
+                ForEach(rules) { r in
+                    RuleRow(item: r,
+                            onToggle: { on in
+                                Task {
+                                    _ = await auth.toggleRule(id: r.id, enabled: on)
+                                    await loadRules()   // 无论成败都回读，避免开关显示与后端不一致
+                                }
+                            },
+                            onDelete: { pendingRuleDelete = r })
+                }
+            }
+            .padding(Spacing.xl)
+            .pastelCard(cornerRadius: Radius.hero)
+        }
+    }
+
+    /// NAS 面板
+    @ViewBuilder
+    private var nasPanelBlock: some View {
+        sectionTitle("NAS 面板", card: .nas)
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+            // v3.9.46：CPU / 内存卡曾接详情弹窗；**v3.9.54 用户判掉**：「去掉CPU和内存卡片的弹窗，
+            // 只显示卡片，点击不再弹窗」→ 摘掉 tapButton 与 zoom 源，sub 里那句"点击查看"一并改实话。
+            MeterCard(name: "CPU", icon: "cpu.fill", value: nas.cpuText,
+                      sub: "整机占用", ratio: nas.cpu / 100.0, color: .blue)
+            MeterCard(name: "内存", icon: "memorychip.fill", value: nas.memUsedText,
+                      sub: "/ \(nas.memTotalText)", ratio: nas.memPct, color: .green)
+            ServiceCard(name: "轻聊后端", icon: "server.rack", running: nas.qingliaoAlive, detail: "Docker 内存 \(nas.qingliaoDockerMemText)")
+                .tapButton { activeSheet = .service }
+                .matchedTransitionSource(id: DashboardSheet.service.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+            ServiceCard(name: "Hermes 网关", icon: "sparkles", running: nas.hermesAlive, detail: nas.hermesMemText)
+                .tapButton { activeSheet = .serviceHermes }
+                .matchedTransitionSource(id: DashboardSheet.serviceHermes.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+            // v2.0.72：Docker 管理卡片（点击弹部署弹窗）
+            ServiceCard(name: "Docker", icon: "shippingbox.fill", running: dockerContainerCount > 0,
+                        detail: dockerContainerCount > 0 ? "\(dockerContainerCount) 个容器 · 点击管理" : "暂无容器 · 点击部署")
+                .tapButton { activeSheet = .docker }
+                .matchedTransitionSource(id: DashboardSheet.docker.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+            ServiceCard(name: "运行时间", icon: "clock.fill", running: true, detail: nas.uptime)
+            // v2.0.86：硬件温度（CPU / NVMe）
+            ServiceCard(name: "温度", icon: "thermometer", running: true, detail: hwDetail)
+            // v3.4.13：磁盘汇总卡并入 NAS 面板网格（与温度卡等尺寸）；看板移除「系统盘」分区卡片栏目（分区已收进磁盘弹窗分组展示）
+            MeterCard(name: "磁盘", icon: "internaldrive.fill", value: nas.maxDiskPctText, sub: "\(nas.disks.filter { $0.isSystem }.count) 系统盘 · \(nas.disks.filter { !$0.isSystem }.count) 数据卷 · 点击查看", ratio: nas.maxDiskPct / 100.0, color: .orange)
+                .tapButton { activeSheet = .disks }
+                .matchedTransitionSource(id: DashboardSheet.disks.id, in: sheetZoomNS)   // v3.9.0：卡片→详情 zoom
+        }
+    }
+
+    /// 模型使用量
+    @ViewBuilder
+    private var usageBlock: some View {
+        // v3.0.36：模型使用量（DeepSeek/StepFun 官方余额；无接口 provider 降级显示）
+        // v3.4.2b：长按任意用量卡 → 只隐藏该 provider 卡（持久化）；
+        // 节底部显示"已隐藏 N 个 · 点击恢复"（弹菜单逐张恢复/全部恢复）
+        sectionTitle("模型使用量", card: .usage)
+        if usageError.isEmpty && providerUsages.isEmpty {
+            Text("加载中…")
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, Spacing.sm)
+        } else if !usageError.isEmpty {
+            Text(usageError)
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, Spacing.sm)
+        } else {
+            let visible = providerUsages.filter { !hiddenUsageProviders.contains($0.id) }
+            if visible.isEmpty {
+                Text("已全部隐藏 · 点下方恢复")
+                    .font(.system(size: Typography.subhead))
+                    .foregroundStyle(.tertiary)
+                    .padding(.vertical, Spacing.sm)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(visible) { u in
+                        UsageCard(usage: u)
+                            // v4.0.105：系统 .contextMenu → 全局同款锚定胶囊菜单（微缩抬起 + 轻纱模糊变暗 + 弹簧错峰）
+                            .anchorLongPressMenu(items: usageCardMenuList(), title: "用量卡片") { item in
+                                switch item.id {
+                                case "hide":
+                                    hideUsageProvider(u.id)
+                                default:
+                                    break
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        if !hiddenUsageProviders.isEmpty {
+            usageRestoreRow()
+        }
+    }
+
+    /// token 用量（v3.9.82：今日/本月，单位 M）
+    @ViewBuilder
+    private var tokenUsageBlock: some View {
+        sectionTitle("token 用量", card: .tokens)
+        if let u = tokenUsage {
+            // v4.0.102：长按重置的确认从**这张卡**的位置长出 —— 卡片把自身 frame 报上来，
+            // 浮层挂在整页最外层（见 dashboardAnchorMenuLayer）。原走 confirmationDialog，从底部升起。
+            TokenUsageCard(usage: u, onReset: { anchor in
+                usageResetAnchor = anchor
+                showUsageResetConfirm = true
+            })
+        } else if !tokenUsageError.isEmpty {
+            Text(tokenUsageError)
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, Spacing.sm)
+        } else {
+            Text("加载中…")
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, Spacing.sm)
+        }
+    }
+
+    /// 设备体检
+    @ViewBuilder
+    private var diagnoseBlock: some View {
+        // v3.0.18：设备一键体检（六维诊断：服务/磁盘/容器/负载/内存/温度）
+        sectionTitle("设备体检", card: .diagnose)
+        DiagnoseCard(items: diagnoseItems, level: diagnoseLevel, summary: diagnoseSummary,
+                     error: diagnoseError, diagnosing: diagnosing) {
+            Task { await runDiagnose() }
+        }
+    }
+
+    /// 路由器
+    @ViewBuilder
+    private var routerBlock: some View {
+        sectionTitle("路由器", card: .router)
+        RouterPanel(router: router,
+                    busy: clashBusy,
+                    onStart: { clashAction("start") },
+                    onStop: { clashAction("stop") },
+                    onRefresh: { Task { await loadRouter() } })
+            .onAppear { Task { await loadRouter() } }
+    }
+
+    /// 钉一钉
+    @ViewBuilder
+    private var pinBlock: some View {
+        // v3.0.74：钉一钉（聊天消息钉到看板）——始终显示
+        sectionTitle("钉一钉", card: .pin)
+        if pinStore.pins.isEmpty {
+            Text("长按聊天消息 → 钉一钉")
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.tertiary)
+                .padding(.vertical, Spacing.md)
+        } else {
+            ForEach(pinStore.pins) { pin in
+                // 删除走卡内 × 与长按菜单。旧版这里挂了 .swipeActions，但宿主是
+                // ScrollView/LazyVStack 不是 List，该修饰符永不生效（死代码，Muse 重构顺带清）。
+                PinCard(pin: pin) {
+                    pinStore.delete(pin)
+                }
             }
         }
     }
 
     // MARK: - 数据
 
-    // v2.0.133g：看板是否可见（离开看板暂停 30s 轮询——隐藏页刷新抢 TabView 切页动画帧）
-    @State private var isDashboardVisible = true
     // v2.0.86：硬件温度状态
     @State private var hwCpu: Double?
     @State private var hwSsd: Double?
@@ -401,16 +728,11 @@ struct DashboardView: View {
 
     // v2.0.87u：天气加载（后端缓存 30 分钟）
     // v2.0.118 fix：带城市参数（原无 city 走 IP 定位——NAS 出口无公网 IP 定位失败 → temp null 不显示温度）
-    private func loadWeather() async {
-        let city = weatherCity.trimmingCharacters(in: .whitespaces)
-        let q = city.isEmpty ? "" : "?city=" + (city.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")
-        if let j = await auth.jsonOrLog("/api/weather\(q)") {
-            weatherTemp = j["temp"] as? Double
-            weatherCode = j["code"] as? Int
-        }
-    }
+    // v3.9.25：删掉原无参 loadWeather()——零调用点（死代码），且它是仓内第 3 份手写
+    //   /api/weather 解析；解析统一走 WeatherService.parseBackend（见下方 loadWeatherWithCity）
 
     // v2.0.87am：手动城市名 → 天气（未设置城市不显示徽章）
+    // v3.9.46：先查进程内天气缓存——看板每次切回、弹窗每次关闭都不再重打 /api/weather
     private func loadWeatherWithCity() async {
         weatherCity = UserDefaults.standard.string(forKey: "qingliao_weather_city") ?? ""
         guard !weatherCity.isEmpty else {
@@ -418,40 +740,43 @@ struct DashboardView: View {
             weatherCode = nil
             return
         }
+        let key = weatherCity          // 缓存键固定用用户存的城市原名（下面会把 weatherCity 换成后端回的名字）
+        if let hit = WeatherCache.value(city: key) {
+            weatherTemp = hit.temp
+            weatherCode = hit.code
+            if !hit.city.isEmpty { weatherCity = hit.city }
+            return
+        }
         let enc = weatherCity.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? weatherCity
         if let j = await auth.jsonOrLog("/api/weather?city=\(enc)") {
-            weatherTemp = j["temp"] as? Double
-            weatherCode = j["code"] as? Int
-            if let c = j["city"] as? String, !c.isEmpty { weatherCity = c }
+            // v3.9.25：改走 WeatherService.parseBackend —— 消除仓内第 3 份手写解析，
+            // 并顺带拿到 num/int 的 NaN/超范围护栏（字段语义与旧写法一致）
+            let s = WeatherService.parseBackend(j)
+            WeatherCache.put(city: key, snap: s)
+            weatherTemp = s.temp
+            weatherCode = s.code
+            if !s.city.isEmpty { weatherCity = s.city }
         }
     }
 
     private func loadRouter() async {
         if let j = await auth.jsonOrLog("/api/router/status") {
             router = RouterStatus.parse(j)
+        } else {
+            // v3.9.41（SR36）：原先 nil 就什么都不写 → 路由器连不上时卡片静默挂着上一轮的旧数字，
+            // 用户以为还是实时值。失败要落到卡片下方那行红字上。
+            router.error = "路由器状态获取失败"
         }
     }
 
     /// v3.0.36：模型使用量（DeepSeek/StepFun 余额 + unsupported 降级）
-    /// v3.1.1 fix：合并 App 云端模式本地新增的 provider——新增 API 自动生成用量卡片
     private func loadProviderUsage() async {
         guard let j = await auth.jsonOrLog("/api/nas/providers-usage") else {
             usageError = "用量查询失败"
             return
         }
         if let ps = j["providers"] as? [[String: Any]] {
-            var list = ps
-            // v3.1.1：云端模式（App 本地 UserDefaults/Keychain）新增的 provider 后端无记录
-            // → 补 unsupported 卡片（显示「控制台查看」），保证新增 API 必出卡片
-            let backendIDs = Set(list.compactMap { $0["provider"] as? String })
-            for p in CloudConfig.shared.providers where !backendIDs.contains(p.providerID) {
-                list.append(["provider": p.providerID,
-                             "name": p.name.isEmpty ? p.providerID : p.name,
-                             "mode": "payg",
-                             "available": false,
-                             "unsupported": true,
-                             "error": "官方无公开用量接口"])
-            }
+            let list = ps
             providerUsages = list.map { ProviderUsage.parse($0) }
             usageError = ""
         } else if let e = j["error"] as? String {
@@ -459,21 +784,59 @@ struct DashboardView: View {
         }
     }
 
+    /// v3.9.82：token 用量（今日/本月，单位 M）—— 端点/解析走 `UsageFetcher` 单一真源
+    /// （#3：`/usage` 命令与这张卡读同一份数据，路径字面量全仓只此一处）
+    private func loadTokenUsage() async {
+        switch await UsageFetcher.fetchTokenUsage(auth: auth) {
+        case .success(let u):
+            tokenUsage = u
+            tokenUsageError = ""
+        case .failure(let f):
+            // 文案与 v3.9.82 一致：后端给 error 字段就显示真因，结构不符才说「暂不可用」
+            tokenUsageError = f.message
+        }
+    }
+
+    /// v3.9.85：长按 token 卡 → 重置统计（后端记重置起点，今日/本月旧账不再计入）
+    private func resetTokenUsage() async {
+        do {
+            let (data, resp) = try await auth.request("/api/nas/token-usage-reset", method: "POST", body: [:])
+            let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            guard resp.statusCode == 200, (j?["ok"] as? Bool) == true else {
+                tokenUsageError = "重置失败，请重试"
+                return
+            }
+            Haptics.notify(.success)
+            await loadTokenUsage()
+        } catch {
+            tokenUsageError = "重置失败，请重试"
+        }
+    }
+
     /// 快捷指令：启动/关闭 Clash
     private func clashAction(_ action: String) {
         // v2.0.102：防抖——操作中再点直接忽略（原两个并发 Task 各自 defer 释放 busy 互相覆盖）
-        guard !router.busy else { return }
-        router.busy = true
+        // SR36：闸门挪到 @State clashBusy。原先存 `router.busy`，而本方法结尾必然 `await loadRouter()`
+        // 整体替换 router（parse 出来的 busy 恒 false）、30s 轮询也会替换 → 闸门形同虚设，连点即并发下发。
+        guard !clashBusy else { return }
+        clashBusy = true
         Task {
-            defer { router.busy = false }
+            defer { clashBusy = false }
+            var reqFailed = false
             if let j = await auth.jsonOrLog("/api/router/clash/\(action)", method: "POST", body: nil) {
                 // v2.0.92：操作成功清空错误显示（失败原因由后端按"服务已启动"输出判断）
                 if (j["ok"] as? Bool) == true {
                     router.error = ""
                 }
                 router = RouterStatus.merge(router, with: j)
+            } else {
+                reqFailed = true
             }
             await loadRouter()
+            if reqFailed {
+                // SR36：请求整个失败（非 2xx/超时）原先连一行提示都不留 → 「点了没反应」
+                router.error = "Clash \(action == "start" ? "启动" : "关闭")请求失败"
+            }
         }
     }
 
@@ -502,7 +865,22 @@ struct DashboardView: View {
         }
     }
 
+    /// v3.9.21：自动规则（条件触发型；与上面"自动化"的延时型是两套）
+    private func loadRules() async {
+        rules = await auth.loadRules()
+    }
+
+    private func removeRule(_ r: RuleItem) async {
+        if await auth.deleteRule(id: r.id) { await loadRules() }
+    }
+
     private func refresh() async {
+        // v3.9.41（SR39）：在途闸门。下拉刷新、30s 轮询、空态「刷新」按钮、执行场景后的补刷
+        // 都调这里，原先无闸门 → 多份「8 路并发」同时在飞：蜂窝下成倍流量，且晚到的旧响应会把
+        // 新值写回去（@State 逐个覆盖，没有序号判定）。重入直接返回——那一轮本来就会拿到新数据。
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
         // v3.0.x：并行请求——7 个独立 API 并发（原串行，每个等前一个完成才发下一个）
         // v3.0.81c：不用 TaskGroup+addTask{@MainActor}——Xcode 26.6 Swift 6 区域隔离检查器对
         // 「闭包捕获 self」的这种写法直接报编译错误（checker bug）。
@@ -514,7 +892,10 @@ struct DashboardView: View {
         async let sugTask: Void = loadSuggestionIfNeeded()
         async let routerTask: Void = loadRouter()
         async let usageTask: Void = loadProviderUsage()
-        _ = await (nasTask, haTask, scenesTask, autosTask, sugTask, routerTask, usageTask)
+        async let rulesTask: Void = loadRules()
+        // v3.9.82：token 用量与其余 8 路并发（同一个在途闸门覆盖）
+        async let tokenTask: Void = loadTokenUsage()
+        _ = await (nasTask, haTask, scenesTask, autosTask, sugTask, routerTask, usageTask, rulesTask, tokenTask)
     }
 
     /// NAS 状态
@@ -529,6 +910,49 @@ struct DashboardView: View {
         if let h = await auth.jsonArrayOrLog("/api/ha/states") {
             haEntities = h.compactMap { HAEntity.parse($0 as? [String: Any] ?? [:]) }
         }
+    }
+
+    // MARK: v3.9.46 安防布防 / 撤防
+
+    /// 点击安防卡：先确认再下发（布防/撤防是会改变家庭安防状态的动作，误触代价高）
+    private func requestArm(_ armed: Bool) {
+        guard alarm != nil else {
+            alarmError = "没找到网关警戒开关（guard_mode），无法布防/撤防"
+            Haptics.error()
+            return
+        }
+        guard !alarmBusy else { return }        // 在途连点直接吞（同 clashAction 的防抖口径）
+        confirmArmTarget = armed
+    }
+
+    /// 真正下发：Aqara 网关警戒模式是个 switch 实体 ⇒ 走 HA 通用服务口
+    /// POST /api/ha/services/switch/turn_on|turn_off（与 HADeviceSheet 控制灯/空调同一条通道）。
+    /// 失败一定要出声（v3.9.41 在 HADeviceSheet 修过一次同样的"静默吞错"），
+    /// 成功后立刻回读 /api/ha/states 让卡片显示真值，不做乐观更新。
+    private func applyArm(_ armed: Bool) {
+        guard let e = alarm else { return }
+        alarmBusy = true
+        let path = armed ? "/api/ha/services/switch/turn_on" : "/api/ha/services/switch/turn_off"
+        Task {
+            defer { alarmBusy = false }
+            do {
+                _ = try await auth.request(path, method: "POST", body: ["entity_id": e.entityID])
+                Haptics.success()
+            } catch {
+                alarmError = "\(armed ? "布防" : "撤防")失败：\(error.localizedDescription)"
+                Haptics.error()
+            }
+            await loadHA()
+        }
+    }
+
+    // v4.0.102：安防确认的按钮原为 confirmationDialog 的内容（armDialogButtons），
+    // 改锚定浮层后直接写进 dashboardAnchorMenuLayer 的 items —— 那里不再是「挤进 body 大表达式的
+    // 动态按钮」，类型检查超时的顾虑不存在，故删掉这个抽出来的 @ViewBuilder。
+    private var armDialogMessage: String {
+        confirmArmTarget == true
+            ? "网关进入警戒模式后，门窗被打开会立即告警。"
+            : "撤防后家中不再告警，请确认不是误触。"
     }
 
     /// 场景列表
@@ -606,10 +1030,25 @@ struct DashboardView: View {
     }
 
     /// v2.0.104：取消自动化（长按卡片）
+    /// v3.9.41（SR38）：原先 `_ = await jsonOrLog(...)` 丢弃返回值就本地摘除——后端没删成时
+    /// 30s 轮询把它原样拉回，用户以为已取消、到点照样执行场景。现按响应走：成功用后端列表覆盖。
     private func cancelAutomation(_ a: AutomationItem) {
+        automationError = ""
         Task {
-            _ = await auth.jsonOrLog("/api/automations/\(a.id)", method: "DELETE", body: nil)
-            automations.removeAll { $0.id == a.id }
+            do {
+                let j = try await auth.json("/api/automations/\(a.id)", method: "DELETE", body: nil)
+                guard (j["ok"] as? Bool) ?? false else {
+                    automationError = "取消失败：\(j["message"] as? String ?? "服务器未删除")"
+                    return
+                }
+                if let list = j["automations"] as? [[String: Any]] {
+                    automations = list.map { AutomationItem($0) }
+                } else {
+                    automations.removeAll { $0.id == a.id }
+                }
+            } catch {
+                automationError = "取消失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -708,13 +1147,21 @@ struct DashboardView: View {
         !(doorbellBattery?.state.contains("unavailable") ?? true)
     }
 
+    // v3.9.19：安防数据源改为 Aqara 网关「警戒模式」开关
+    // （用户已移除萤石插件，原 sensor.she_xiang_tou_alarmstatus 不复存在；
+    //   后端 ha_proxy._keep_entity 已同步放行 guard_mode，否则 App 收不到这个实体）
     private var alarm: HAEntity? {
-        haEntities.first { $0.entityID.contains("alarmstatus") }
+        haEntities.first { $0.entityID.contains("guard_mode") }
     }
-    private var haAlarm: String { alarm?.state ?? "--" }
     private var haAlarmArmed: Bool {
         guard let st = alarm?.state else { return false }
-        return ["布防", "armed", "armed_home", "armed_away", "on"].contains(st)
+        return ["on", "布防", "armed", "armed_home", "armed_away"].contains(st)
+    }
+    /// 开关的 on/off 映射成中文（原 alarmstatus 的 state 本身就是中文，可直接显示）
+    private var haAlarm: String {
+        guard let st = alarm?.state else { return "--" }
+        if st.isEmpty || st.contains("unavailable") { return "离线" }
+        return haAlarmArmed ? "布防" : "撤防"
     }
 
     private var tempSensor: HAEntity? {
@@ -730,1040 +1177,469 @@ struct DashboardView: View {
         return String(format: "%.1f°", v)
     }
 
-    private func sectionTitle(_ s: String) -> some View {
-        Text(s)
-            .font(.system(size: 15, weight: .bold))
-            .padding(.top, 6)
+    // MARK: v3.9.46 卡片详情弹窗的数据切片（都在已轮询的 haEntities 里挑，零新接口）
+
+    /// 实体是否"可用"（v3.9.54 收口，用户：「只保留可用卡片，离线卡片不显示」）：
+    /// 三张设备弹窗（门锁/猫眼/温度）共用这一条判定。HA 的离线是**状态串**而不是独立标记，
+    /// 常见三种写法都要认（`unavailable` / `offline` / `unknown`），口径同既有 `climates` 过滤。
+    private func isAvailable(_ e: HAEntity) -> Bool {
+        let st = e.state
+        return !st.isEmpty && !st.contains("unavailable")
+            && !["offline", "unknown"].contains(st)
     }
-}
 
-// MARK: - 服务控制 sheet（HomeKit 卡片式：信息卡 + 重试卡 + 停止卡）
+    // v4.0.109：用户要求「删掉看板页的连接器栏目」→ 栏目 + 面板（ConnectorPanelSheet）整块退役。
+    //   连带删除：connectorsBlock / DashboardSheet.connectorPanel / haAvailableCount（唯一消费者）
+    //   / AfterPanelSheet + pendingSheetAfterPanel + presentedAfterPanel（面板里那套「关面板再弹设置页」的二段跳转）。
+    //   面板里的六类接入（邮件 / 网盘 / 日历与提醒 / MCP / 智能家居 / 生活卡片）在**设置页各有入口**
+    //   （邮件开关在 MailSettingsSheet、日历/提醒在「权限与 AI 操控」、MCP/生活卡/网盘在设置里），
+    //   能力不丢，只是不再从看板进入。
 
-/// v3.0.36：服务类型（轻聊后端 / Hermes 网关）
-enum QLServiceKind: String {
-    case qingliao, hermes
-
-    var title: String {
-        switch self {
-        case .qingliao: return "轻聊后端"
-        case .hermes: return "Hermes 网关"
+    /// 门锁相关实体：门锁本体（bacn01）+ lock 域 + 门磁一类含 door_lock 的实体。
+    /// v3.9.54：再叠一层 `isAvailable` —— 离线的实体不进弹窗（用户点名）。
+    /// ⚠️ 实际能到这里的不多：后端 `ha_proxy._keep_entity` 只放行 `(bacn01|chuangmi) + battery_level`
+    ///    这类少数实体，`lock.*` 域根本没下发，所以这张弹窗目前基本只有"门锁电量"一枚卡。
+    ///    要弹窗里出现锁体开关量，得先放宽后端白名单（那是后端改动，不在本轮）。
+    private var lockEntities: [HAEntity] {
+        haEntities.filter {
+            ($0.entityID.contains("bacn01")
+                || $0.entityID.hasPrefix("lock.")
+                || $0.entityID.contains("door_lock"))
+                && isAvailable($0)
         }
+        .sorted { $0.entityID < $1.entityID }
     }
 
-    var icon: String {
-        switch self {
-        case .qingliao: return "server.rack"
-        case .hermes: return "sparkles"
+    /// 猫眼 / 门铃：**只保留「小白智能猫眼」这台设备自己的实体**（v3.9.54 用户点名）。
+    /// 原来写的是 `contains("chuangmi") || contains("doorbell")` —— 创米（chuangmi）是品牌名，
+    /// 家里那枚**创米小白智能插座** `switch.chuangmi_cn_237985068_m3_on_p_2_1`
+    /// 也是 chuangmi，于是被一起拽进弹窗，看着就是"猫眼弹窗里有个不相干的东西"。
+    /// 现在：品牌命中后还要过两道排除（开关域、插座型号 `_m3_` / `on_p_2_1` / `plug`），
+    /// 并滤掉离线实体。
+    private var doorbellEntities: [HAEntity] {
+        haEntities.filter {
+            ($0.entityID.contains("chuangmi") || $0.entityID.contains("doorbell")
+                || $0.friendlyName.contains("猫眼"))
+                && !isDoorbellPlug($0.entityID)
+                && isAvailable($0)
         }
+        .sorted { $0.entityID < $1.entityID }
     }
 
-    var subtitle: String {
-        switch self {
-        case .qingliao: return "轻聊后端服务"
-        case .hermes: return "Hermes 网关服务"
+    /// 创米小白**插座**（不是猫眼）：开关域本体 + 它的子通道/电量传感器一律算插座。
+    /// 插座实体名里带 `_m3_`（型号 M3）或 `on_p_2_1`（miio 通道），据此识别。
+    private func isDoorbellPlug(_ id: String) -> Bool {
+        id.hasPrefix("switch.") || id.contains("_m3_") || id.contains("on_p_2_") || id.contains("_plug")
+    }
+
+    /// 全部可用的温度计（卡片只显室内那一个，弹窗列各房间）
+    private var roomTempEntities: [HAEntity] {
+        haEntities.filter {
+            $0.entityID.hasPrefix("sensor.")
+                && $0.entityID.contains("temperature")
+                && Double($0.state) != nil
+                && isAvailable($0)
         }
+        .sorted { $0.friendlyName < $1.friendlyName }
     }
 
-    var restartBody: [String: Any] { ["service": rawValue] }
-}
-
-struct ServiceControlSheet: View {
-    @Environment(AuthStore.self) private var auth
-    @Environment(\.dismiss) private var dismiss
-
-    let service: QLServiceKind
-
-    @State private var busy = false
-    @State private var info: String
-    @State private var running: Bool?   // 真实运行状态
-    @State private var showStopConfirm = false
-
-    init(service: QLServiceKind) {
-        self.service = service
-        _info = State(initialValue: service == .qingliao ? "管理轻聊后端服务" : "管理 Hermes 网关服务")
+    /// 安防卡副标题：没有 guard_mode 实体时要说实话，别写"点击布防"骗人
+    private var alarmSub: String {
+        if alarm == nil { return "未找到网关警戒开关" }
+        if alarmBusy { return "正在下发…" }
+        return haAlarmArmed ? "布防中 · 点击撤防" : "已撤防 · 点击布防"
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(service.title)
-                    .font(.system(size: 17, weight: .bold))
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
+    /// v4.0.20：栏目头 = 标题 + 尾部「拖动把手」图标，并挂**长按拖动排序**手势。
+    /// ⚠️ 手势只落在栏目头这一行（纯 Text/Image，没有别的交互子视图）——
+    ///    看板里不少栏目内容自带长按（UsageCard / 场景卡 / 自动化卡的 contextMenu、
+    ///    TokenUsageCard 的「重置」长按），若把拖动挂在整块栏目上，那些既有长按会被拖动会话吃掉。
+    private func sectionTitle(_ s: String, card: BoardCard) -> some View {
+        HStack(spacing: Spacing.sm) {
+            // v4.0.85：行首图标底（与生活页板块头 v4.0.84 方案 B① 同款：20pt BadgeShell + 白符号）。
+            // 符号 / 配色只读 BoardCardStyle.swift 那一份（card.icon / card.tint），别在这里内联；
+            // 几何走 BadgeShell —— 别手写 cornerRadius（LifeBadges.swift 头注：「迟早漂移」）。
+            Image(systemName: card.icon)
+                .font(.system(size: 20 * 0.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .modifier(BadgeShell(size: 20, color: card.tint))
+            Text(s)
+                .font(.system(size: Typography.body, weight: .bold))
+            Spacer(minLength: 0)
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: Typography.caption, weight: .semibold))
+                .foregroundStyle(dragSession.card == card ? Color.accentColor : Color.secondary.opacity(0.5))
+        }
+        .padding(.top, Spacing.sm)
+        .contentShape(Rectangle())   // 整行都可长按（不只盯着那两个字）
+        .accessibilityLabel("\(s)，长按可拖动调整顺序")
+        .simultaneousGesture(boardDragGesture(card))
+    }
 
-            // 服务信息卡
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.blue.opacity(0.15))
-                    Image(systemName: service.icon)
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
+    /// v4.0.20：长按栏目头进入拖动 → 松手按落位几何换位并落盘。
+    /// 手法与首页卡片一致（Core/HomeCardOrder.swift 那套）：长按 + 拖动序列手势。
+    /// 栏目头没有 Button，理论上 `.gesture` 也够，但沿用 simultaneousGesture 以防将来栏目头加按钮时被抢。
+    private func boardDragGesture(_ card: BoardCard) -> some Gesture {
+        LongPressGesture(minimumDuration: BoardCardOrder.longPressSeconds)
+            .sequenced(before: DragGesture(minimumDistance: 2))
+            .onChanged { value in
+                guard case .second(true, let drag) = value else { return }
+                if dragSession.card != card {
+                    withAnimation(Motion.snap) { dragSession.card = card; dragSession.offsetY = 0 }
+                    Haptics.tap()
                 }
-                .frame(width: 42, height: 42)
+                dragSession.offsetY = drag?.translation.height ?? 0
+            }
+            .onEnded { value in
+                guard dragSession.card == card else { dragSession.card = nil; dragSession.offsetY = 0; return }
+                var dy: CGFloat = 0
+                if case .second(true, let drag?) = value { dy = drag.translation.height }
+                dragSession.card = nil
+                dragSession.offsetY = 0
+                // 手指按住没动（位移 < 阈值）→ 不算拖动，松手不换位
+                guard BoardCardOrder.isRealDrag(dx: 0, dy: Double(dy)),
+                      let from = visibleCards.firstIndex(of: card) else { return }
+                let heights = visibleCards.map { Double(sectionHeights[$0] ?? 0) }
+                let target = BoardCardOrder.dragTarget(from: from, dy: Double(dy),
+                                                       heights: heights,
+                                                       spacing: Double(BoardCardOrder.sectionSpacing))
+                guard target != from else { return }
+                withAnimation(Motion.settle) { applyBoardMove(card, to: target) }
+                Haptics.success()
+            }
+    }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(service.subtitle)
-                        .font(.system(size: 14, weight: .semibold))
-                    Text(info)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(running == true ? Color.green : (running == false ? Color.red : Color.gray))
-                        .frame(width: 7, height: 7)
-                    Text(running == true ? "运行中" : (running == false ? "已停止" : "检测中"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(running == true ? Color.green : (running == false ? Color.red : Color.secondary))
-                }
-            }
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))  // v2.0.87h：弹窗玻璃下扁平化
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .padding(.horizontal, 16)
-            .task {
-                // 真实运行状态
-                if let n = await auth.jsonOrLog("/api/nas/status") {
-                    let st = NASStatus.parse(n)
-                    running = service == .qingliao ? st.qingliaoAlive : st.hermesAlive
-                }
-            }
+    /// v4.0.20：换位后写回**完整**顺序（被隐藏的栏目留在原槽）+ 落盘到既有键。
+    /// 落位/写回几何全在 BoardCardOrder（UI 只负责量尺寸与调它，不自拼顺序）。
+    private func applyBoardMove(_ card: BoardCard, to target: Int) {
+        let moved = BoardCardOrder.move(visibleCards, kind: card, to: target)
+        let full = BoardCardOrder.mergeVisible(oldFull: orderedCards,
+                                               newVisible: moved,
+                                               hidden: hiddenCards)
+        cardOrderRaw = BoardCardOrder.encode(full)
+    }
 
-            // 重试卡
-            Button {
-                restart()
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle().fill(Color.accentColor)
-                        if busy {
-                            ProgressView().tint(.white).scaleEffect(0.7)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("重试服务")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(service == .qingliao ? "重启轻聊后端进程" : "重启 Hermes 网关进程")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(14)
-                .background(Color(uiColor: .secondarySystemGroupedBackground))  // v2.0.87h：弹窗玻璃下扁平化
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-
-            // 停止卡（Hermes 网关不支持停止，隐藏）
-            if service == .qingliao {
-                Button {
-                    showStopConfirm = true
-                } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle().fill(Color.red.opacity(0.15))
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.red)
-                    }
-                    .frame(width: 36, height: 36)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("停止服务")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.red)
-                        Text("停止后轻聊将不可用")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(14)
-                .background(Color.red.opacity(0.07))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.red.opacity(0.25), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .confirmationDialog("停止后轻聊将完全不可用，需在 NAS 上手动启动", isPresented: $showStopConfirm, titleVisibility: .visible) {
-                Button("停止服务", role: .destructive) {
-                    stopService()
-                }
-                Button("取消", role: .cancel) {}
-            }
-            }
-
+    /// v3.4.2b：已隐藏用量卡恢复行（点击弹菜单逐张恢复/全部恢复）——独立方法
+    /// 防 confirmationDialog 动态按钮在 body 大表达式内 type-check 超时
+    private func usageRestoreRow() -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: Typography.caption))
+                .foregroundStyle(.tertiary)
+            Text("已隐藏 \(hiddenUsageProviders.count) 个模型服务 · 点击恢复")
+                .font(.system(size: Typography.subhead))
+                .foregroundStyle(.tertiary)
             Spacer()
         }
-        .background(Color(uiColor: .systemBackground))
+        .padding(.horizontal, Spacing.xl)
+        .padding(.vertical, Spacing.md)
+        .pastelCard(cornerRadius: Radius.hero)   // v4.0.120：看板页卡统一淡彩卡 + 圆角 22
+        .contentShape(Rectangle())
+        .tapButton { showUsageRestore = true }
+        // v4.0.76：锚点采集——空态提示条全局 frame（恢复菜单从条位置弹出；原居中 confirmationDialog）
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+            usageRestoreAnchor = $0
+        }
+        // 🚨 v4.0.77：恢复菜单浮层**从这里挪到整页最外层**（与聊天页三点菜单同族问题）——
+        // 挂在「已隐藏 N 个模型服务」这一行上时，`.overlay` 的层序跟同级兄弟一致：后面的看板卡片
+        // 压在上面 → 菜单被卡片盖住，轻纱也只罩住一行。见 dashboardAnchorMenuLayer + body 最外层 .overlay。
     }
 
-    private func restart() {
-        guard !busy else { return }
-        busy = true
-        info = "正在重启服务..."
-        Task {
-            defer { busy = false }
-            do {
-                _ = try await auth.request("/api/nas/service/restart", method: "POST",
-                                           body: service.restartBody)
-                info = "重试指令已发送，服务即将重启"
-                Task {
-                    try? await Task.sleep(for: .seconds(2))
-                    if !Task.isCancelled { dismiss() }
-                }
-            } catch {
-                info = "发送失败，请检查连接"
-            }
+    /// v3.9.40（#15）：栏目 → 视图。
+    /// ⚠️ 刻意返回 AnyView：10 个各异的 opaque 类型挤进同一个 @ViewBuilder switch，
+    /// 表达式类型推导会超时（本仓 ChatView / ChatMessageBubble 的 body 拆分注释都是这条坑）。
+    private func boardBlock(_ card: BoardCard) -> AnyView {
+        switch card {
+        case .suggestion:  return AnyView(smartSuggestionBlock)
+        case .home:        return AnyView(homeDevicesBlock)
+        case .scenes:      return AnyView(scenesBlock)
+        case .automations: return AnyView(automationsBlock)
+        case .rules:       return AnyView(rulesBlock)
+        case .nas:         return AnyView(nasPanelBlock)
+        case .usage:       return AnyView(usageBlock)
+        case .tokens:      return AnyView(tokenUsageBlock)
+        case .diagnose:    return AnyView(diagnoseBlock)
+        case .router:      return AnyView(routerBlock)
+        case .pin:         return AnyView(pinBlock)
         }
     }
 
-    private func stopService() {
-        guard !busy else { return }
-        busy = true
-        info = "正在停止服务..."
-        Task {
-            defer { busy = false }
-            do {
-                _ = try await auth.request("/api/nas/service/stop", method: "POST",
-                                           body: service.restartBody)
-                info = "停止指令已发送"
-                Task {
-                    try? await Task.sleep(for: .seconds(1.5))
-                    if !Task.isCancelled { dismiss() }
-                }
-            } catch {
-                info = "发送失败，请检查连接"
-            }
-        }
-    }
-}
-
-// MARK: - HA 设备控制 sheet（HomeKit 风格：灯=卡片网格 / 空调=模式控制卡）
-
-struct HADeviceSheet: View {
-    @Environment(AuthStore.self) private var auth
-    @Environment(\.dismiss) private var dismiss
-    let title: String
-    let domain: String
-
-    @State private var entities: [HAEntity] = []
-    @State private var loading = true
-    @State private var busyID: String?
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 17, weight: .bold))
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 8)
-
-            if loading {
-                Spacer()
-                ProgressView().tint(.secondary)
-                Spacer()
-            } else if entities.isEmpty {
-                Spacer()
-                Text("暂无可用设备")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.tertiary)
-                Spacer()
-            } else if domain == "light" {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        ForEach(entities) { e in
-                            lightCard(e)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                }
-            } else {
-                // 空调：模式控制卡
-                ScrollView {
-                    VStack(spacing: 12) {
-                        ForEach(entities) { e in
-                            climateCard(e)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                }
-            }
-        }
-        // v2.0.87l：弹窗玻璃罩效果不佳（用户反馈）→ 全部回退普通背景
-        .background(Color(uiColor: .systemBackground))
-        .task { await load() }
-    }
-
-    // MARK: - 灯卡（PWA HomeKit 复刻：渐变图标容器 + 圆形小开关）
-
-    private func lightCard(_ e: HAEntity) -> some View {
-        let isOn = e.state == "on"
-        // 拆成 AnyShapeStyle 单一类型（三元 LinearGradient vs Color 会让编译器类型检查超时）
-        let iconBG: AnyShapeStyle = isOn
-            ? AnyShapeStyle(LinearGradient(colors: [Color.yellow.opacity(0.30), Color.orange.opacity(0.18)],
-                                           startPoint: .top, endPoint: .bottom))
-            : AnyShapeStyle(Color(uiColor: .systemGray6))
-        return Button {
-            toggle(e)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    // 图标容器：点亮=黄色渐变光晕 / 熄灭=灰底
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(iconBG)
-                        Image(systemName: "sun.max.fill")
-                            .font(.system(size: 24, weight: .medium))
-                            .foregroundStyle(isOn ? Color.yellow : Color.gray.opacity(0.5))
-                            .shadow(color: isOn ? Color.yellow.opacity(0.8) : .clear, radius: 8)
-                    }
-                    .frame(width: 46, height: 46)
-                    Spacer()
-                    // 圆形小开关（PWA .ha-toggle 同款）
-                    ZStack {
-                        Circle()
-                            .fill(isOn ? Color.accentColor : Color(uiColor: .systemGray5))
-                        if busyID == e.entityID {
-                            ProgressView().tint(.white).scaleEffect(0.65)
-                        } else {
-                            Image(systemName: "power")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(isOn ? .white : Color.secondary)
-                        }
-                    }
-                    .frame(width: 24, height: 24)
-                    .shadow(color: isOn ? Color.accentColor.opacity(0.45) : .clear, radius: 4)
-                }
-                Text(displayName(e))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                Text(isOn ? "已开启" : "已关闭")
-                    .font(.system(size: 10.5))
-                    .fontWeight(isOn ? .semibold : .regular)
-                    .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-            }
-            .padding(12)
-            .frame(minHeight: 92)
-            // v2.0.87h：弹窗液态玻璃下卡片扁平化（去白圆角底，仅极轻底区分）
-            // v3.0.6 fix：卡片补描边（用户要求每个开关卡都描框）
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isOn ? Color.accentColor.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(isOn ? 0.28 : 0.10), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - 空调卡（PWA climate-card 复刻：跨行渐变卡 + 电源圆钮 + 模式胶囊）
-
-    private func climateCard(_ e: HAEntity) -> some View {
-        let attrs = e.attributes
-        let cur = (attrs["current_temperature"] as? Double) ?? 0
-        let target = (attrs["temperature"] as? Double) ?? 24
-        let step = (attrs["target_temp_step"] as? Double) ?? 1
-        let modes = (attrs["hvac_modes"] as? [String]) ?? ["off", "auto", "cool", "dry", "heat", "fan_only"]
-        // 关闭模式统一置顶（所有空调卡片一致）
-        let orderedModes = ["off"] + modes.filter { $0 != "off" }
-        let isOn = e.state != "off" && e.state != "unavailable"
-
-        return VStack(alignment: .leading, spacing: 10) {
-            // 顶部：图标 + 名称/状态 + 电源（关闭按钮统一在最右）
-            HStack(spacing: 10) {
-                Image(systemName: "snowflake")
-                    .font(.system(size: 24))
-                    .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayName(e))
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                    Text(isOn ? modeName(e.state) : "已关闭")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
-                }
-                Spacer()
-                // 电源圆钮（统一贴最右）
-                Button {
-                    toggle(e)
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(isOn ? Color.accentColor : Color(uiColor: .systemGray5))
-                        Image(systemName: "power")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(isOn ? .white : Color.secondary)
-                    }
-                    .frame(width: 32, height: 32)
-                    .shadow(color: isOn ? Color.accentColor.opacity(0.5) : .clear, radius: 6)
-                }
-                .buttonStyle(.plain)
-            }
-
-            // 温度：目标大字 + 室温 + 步进
-            HStack(spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(String(format: "%.0f", target))
-                        .font(.system(size: 32, weight: .bold))
-                    Text("°")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
-                }
-                Text("室温 \(String(format: "%.0f", cur))°")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    setTemp(e, value: target - step)
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 30, height: 30)
-                        .background(Color(uiColor: .systemGray5), in: Circle())
-                }
-                .buttonStyle(.plain)
-                Button {
-                    setTemp(e, value: target + step)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 30, height: 30)
-                        .background(Color(uiColor: .systemGray5), in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            // 模式按钮行
-            HStack(spacing: 8) {
-                ForEach(orderedModes, id: \.self) { m in
-                    Button {
-                        setMode(e, mode: m)
-                    } label: {
-                        // v2.0.87k：判定 lowercased（HA 部分实体返回 "Off" 大写导致选中态不匹配）
-                        let active = e.state.lowercased() == m
-                        Text(modeName(m))
-                            .font(.system(size: 11, weight: active ? .bold : .medium))
-                            .foregroundStyle(active ? Color.white : Color.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(active ? Color.accentColor : Color(uiColor: .systemGray5))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(active ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1.2)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // v2.0.96：风速调节行（auto/低/中/高；关闭时禁用）
-            if isOn {
-                let fanModes = (attrs["fan_modes"] as? [String]) ?? []
-                if !fanModes.isEmpty {
-                    let curFan = (attrs["fan_mode"] as? String) ?? ""
-                    HStack(spacing: 8) {
-                        ForEach(fanModes, id: \.self) { f in
-                            Button {
-                                setFanMode(e, mode: f)
-                            } label: {
-                                let active = curFan.lowercased() == f.lowercased()
-                                Text(fanModeName(f))
-                                    .font(.system(size: 11, weight: active ? .bold : .medium))
-                                    .foregroundStyle(active ? Color.white : Color.primary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(active ? Color.indigo : Color(uiColor: .systemGray5))
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(
-            // v2.0.87j：弹窗玻璃下扁平化（渐变末端白底 → 轻透明）
-            LinearGradient(colors: [isOn ? Color.blue.opacity(0.20) : Color.blue.opacity(0.08), Color(uiColor: .secondarySystemGroupedBackground)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(isOn ? Color.accentColor.opacity(0.35) : Color.white.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: isOn ? Color.accentColor.opacity(0.15) : .clear, radius: 10, y: 3)
-    }
-
-    /// 模式显示名
-    private func modeName(_ m: String) -> String {
-        switch m {
-        case "off": "关闭"
-        case "auto": "自动"
-        case "cool": "制冷"
-        case "heat": "制热"
-        case "dry": "除湿"
-        case "fan_only": "送风"
-        default: m
-        }
-    }
-
-    /// v2.0.96：风速显示名
-    private func fanModeName(_ f: String) -> String {
-        switch f.lowercased() {
-        case "auto": "自动"
-        case "low": "低"
-        case "medium", "mid": "中"
-        case "high": "高"
-        case "sleep": "睡眠"
-        default: f
-        }
-    }
-
-    /// v2.0.96：风速调节
-    private func setFanMode(_ e: HAEntity, mode: String) {
-        callService(domain: "climate", service: "set_fan_mode", entityID: e.entityID,
-                    extra: ["fan_mode": mode])
-    }
-
-    // MARK: - 服务调用（Task 内只捕获 Sendable 值）
-
-    private func toggle(_ e: HAEntity) {
-        // switch 域实体（NAS 插座/消毒柜追加进灯列表）用 switch 服务域
-        if e.entityID.hasPrefix("switch.") {
-            callService(domain: "switch", service: "toggle", entityID: e.entityID, extra: nil)
-        } else if domain == "climate" {
-            // v2.0.102：climate 域无 toggle 服务——开=auto，关=off（原调 climate.toggle 永远无效）
-            callService(domain: "climate", service: "set_hvac_mode", entityID: e.entityID,
-                        extra: ["hvac_mode": e.state == "off" ? "auto" : "off"])
-        } else {
-            callService(domain: domain, service: "toggle", entityID: e.entityID, extra: nil)
-        }
-    }
-
-    private func setMode(_ e: HAEntity, mode: String) {
-        callService(domain: "climate", service: "set_hvac_mode", entityID: e.entityID,
-                    extra: ["hvac_mode": mode])
-    }
-
-    private func setTemp(_ e: HAEntity, value: Double) {
-        callService(domain: "climate", service: "set_temperature", entityID: e.entityID,
-                    extra: ["temperature": value])
-    }
-
-    private func callService(domain: String, service: String, entityID: String, extra: [String: Any]?) {
-        guard busyID == nil else { return }
-        busyID = entityID
-        let id = entityID
-        let path = "/api/ha/services/\(domain)/\(service)"
-        var body: [String: Any] = ["entity_id": id]
-        if let extra { body.merge(extra) { _, new in new } }
-        Task {
-            defer { busyID = nil }
-            do {
-                _ = try await auth.request(path, method: "POST", body: body)
-            } catch {
-                // 控制失败静默
-            }
-            await load()
-        }
-    }
-
-    private func load() async {
-        if let arr = try? await auth.jsonArray("/api/ha/states") {
-            let all = arr.compactMap { HAEntity.parse($0 as? [String: Any] ?? [:]) }
-            var list = all.filter {
-                $0.entityID.hasPrefix(domain + ".") && !$0.state.contains("unavailable")
-            }
-            if domain == "light" {
-                // 灯列表过滤指示灯（NAS 查询指示灯等不参与），追加 NAS 插座/消毒柜 switch 实体（可控制）
-                list = list.filter { !$0.entityID.contains("indicator_light") }
-                let extraSwitches = all.filter {
-                    ["switch.chuangmi_cn_237985068_m3_on_p_2_1",
-                     "switch.lumi_cn_lumi_158d00039bca0b_v1_on_p_2_1"].contains($0.entityID)
-                }
-                list.append(contentsOf: extraSwitches)
-            }
-            entities = list
-        }
-        loading = false
-    }
-
-    /// 设备显示名：friendly_name 太长时取第一段
-    private func displayName(_ e: HAEntity) -> String {
-        var name = e.friendlyName
-        if name.isEmpty {
-            name = e.entityID
-        } else {
-            // 小米设备 friendly_name 常含重复（"客厅灯  客厅灯 开关"）→ 去重保留第一段
-            let parts = name.split(separator: " ").filter { !$0.isEmpty }
-            if parts.count >= 2 && parts[0] == parts[1] {
-                name = String(parts[0])
-            }
-        }
-        return name
-    }
-}
-
-// MARK: - 磁盘弹窗（点看板"磁盘"卡弹出，2 列卡片）
-
-struct DisksSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let disks: [NASDisk]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("全部磁盘")
-                    .font(.system(size: 17, weight: .bold))
-                Spacer()
-                Text("\(disks.count) 个分区")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
-
-            ScrollView {
-                // v3.0.36：按 kind 分组显示（系统盘分区 / 数据卷）
-                let system = disks.filter { $0.isSystem }
-                let data = disks.filter { !$0.isSystem }
-                VStack(alignment: .leading, spacing: 14) {
-                    if !system.isEmpty {
-                        Text("系统盘分区")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(system) { d in
-                                DiskTile(disk: d)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    if !data.isEmpty {
-                        Text("数据卷")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(data) { d in
-                                DiskTile(disk: d)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-                .padding(.top, 8)
-                .padding(.bottom, 20)
-            }
-        }
-        .background(Color(uiColor: .systemBackground))
-    }
-}
-
-// MARK: - v2.0.96 场景项
-
-struct SceneItem: Identifiable {
-    let id: String
-    let name: String
-    let actionCount: Int
-    init(_ d: [String: Any]) {
-        name = d["name"] as? String ?? ""
-        id = name
-        actionCount = (d["actions"] as? [[String: Any]])?.count ?? 0
-    }
-}
-
-// MARK: - v2.0.104 定时自动化（倒计时卡片）
-
-struct AutomationItem: Identifiable {
-    let id: String
-    let name: String
-    let remaining: Int
-    let runAt: Date
-    init(_ d: [String: Any]) {
-        id = d["id"] as? String ?? UUID().uuidString
-        name = d["name"] as? String ?? "自动化"
-        remaining = (d["remaining"] as? Int) ?? 0
-        runAt = Date(timeIntervalSince1970: ((d["run_at"] as? Double) ?? 0))
-    }
-}
-
-// MARK: - 磁盘磁贴（与 DeviceCard/MeterCard 同款 HomeKit 卡片风格）
-
-struct DiskTile: View {
-    let disk: NASDisk
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(shortName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(disk.pctText)
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(disk.pct > 90 ? .red : (disk.pct > 75 ? .orange : .primary))
-            }
-            Text(disk.pctText)
-                .font(.system(size: 18, weight: .bold))
-                .padding(.top, 6)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color(uiColor: .systemGray5))
-                    Capsule()
-                        .fill(disk.pct > 90 ? Color.red : (disk.pct > 75 ? Color.orange : Color.green))
-                        .frame(width: geo.size.width * min(max(disk.pct / 100.0, 0), 1))
-                }
-            }
-            .frame(height: 4)
-            .padding(.top, 7)
-            Text("\(disk.usedText) / \(disk.totalText)")
-                .font(.system(size: 10))
+    /// v3.9.40（#15）：底部「自定义卡片」入口（与用量恢复行同款低调样式）
+    private var cardEditorEntry: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "square.and.pencil")
+                .font(.system(size: Typography.caption))
                 .foregroundStyle(.tertiary)
-                .padding(.top, 3)
-        }
-        .padding(12)
-        .dashboardCard()
-    }
-
-    /// 挂载点短名（/dev/mapper/... → volume1）
-    private var shortName: String {
-        let parts = disk.mnt.split(separator: "/").filter { !$0.isEmpty }
-        return parts.last.map(String.init) ?? disk.mnt
-    }
-}
-
-/// v3.0.36 模型使用量卡片（与 MeterCard/ServiceCard 同款 HomeKit 卡片风格）
-
-/// 每 provider 一张：图标 + 名 + 余额/用量 + 副文本 + 状态；plan 模式加用量进度条
-struct UsageCard: View {
-    let usage: ProviderUsage
-
-    private var statusColor: Color {
-        if usage.unsupported { return .gray }
-        if !usage.available { return .red }
-        if usage.mode == "plan" {
-            if let m = usage.usagePercent["monthly"] {
-                return m >= 90 ? .red : (m >= 60 ? .orange : .green)
-            }
-            return .green
-        }
-        if usage.total <= 10 { return .orange }   // 余额低于 10 元预警
-        return .green
-    }
-
-    private var icon: String {
-        switch usage.provider {
-        case "deepseek": return "d.circle.fill"
-        case "stepfun": return "s.circle.fill"
-        case "xiaomi": return "x.circle.fill"
-        case "opencode-apple", "opencode": return "o.circle.fill"
-        case "sensenova": return "s.square.fill"
-        case "zai": return "z.circle.fill"
-        default: return "terminal.fill"
-        }
-    }
-
-    /// plan 模式月用量进度（0-100；无数据返回 nil 不显示条）
-    private var planPercent: Double? {
-        guard usage.mode == "plan" else { return nil }
-        return usage.usagePercent["monthly"]
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(statusColor.opacity(0.15))
-                    Image(systemName: icon)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(statusColor)
-                }
-                .frame(width: 28, height: 28)
-                Text(usage.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer()
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-            }
-            Text(usage.balanceText)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(usage.unsupported ? Color.secondary : statusColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            // v3.0.36 plan（opencode）：月用量进度条
-            if let pct = planPercent, usage.mode == "plan" {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color(uiColor: .systemGray5))
-                        Capsule()
-                            .fill(pct >= 90 ? Color.red : (pct >= 60 ? Color.orange : Color.green))
-                            .frame(width: geo.size.width * min(max(pct / 100.0, 0), 1))
-                    }
-                }
-                .frame(height: 4)
-            }
-            Text(usage.detailText)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(12)
-        .dashboardCard()
-    }
-}
-
-enum DeviceStatus { case on, off, warn }
-
-struct DeviceCard: View {
-    let name: String
-    let icon: String   // v2.0.85e 图标
-    let value: String
-    let sub: String
-    let status: DeviceStatus
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(status == .on ? Color.accentColor : Color.secondary)
-                Text(name)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                    .shadow(color: color.opacity(0.6), radius: 4)
-            }
-            Text(value)
-                .font(.system(size: 18, weight: .bold))
-                .padding(.top, 6)
-            Text(sub)
-                .font(.system(size: 10))
+            Text(hiddenCards.isEmpty ? "自定义卡片（排序 / 隐藏）"
+                                     : "自定义卡片 · 已隐藏 \(hiddenCards.count) 个栏目")
+                .font(.system(size: Typography.subhead))
                 .foregroundStyle(.tertiary)
-                .padding(.top, 2)
+            Spacer()
         }
-        .padding(12)
-        .dashboardCard()
+        .padding(.horizontal, Spacing.xl)
+        .padding(.vertical, Spacing.md)
+        .pastelCard(cornerRadius: Radius.hero)
+        .contentShape(Rectangle())
+        .tapButton { showCardEditor = true }
+    }
+    // MARK: - v3.9.100+ 弹窗与刷新逻辑（巨型 body 拆分）
+    //
+    // 由头：L118..L344 的 227 行 body 是本仓已踩过两次的「Unable to type-check this
+    // expression in reasonable time」高危形态（一次漏检 = 20 分钟 CI 循环）。
+    // sheet 的 switch 尤其致命：13 个 case 各带 detent + zoom 转场，合成一个大表达式。
+    // 这里原样搬成下面三个成员 —— 视图顺序、层级、闭包、修饰符逐字未变。
+
+    /// activeSheet 弹窗内容（原 body 内 `.sheet(item:onDismiss:)` 的 switch）
+    @ViewBuilder
+    private func sheetContent(for s: DashboardSheet) -> some View {
+        switch s {
+        case .lights:
+            HADeviceSheet(title: "客厅灯", domain: "light")
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.lights.id, in: sheetZoomNS))   // v3.9.0
+        case .climate:
+            HADeviceSheet(title: "空调", domain: "climate")
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.climate.id, in: sheetZoomNS))   // v3.9.0
+        case .service:
+            ServiceControlSheet(service: .qingliao)
+                .presentationDetents([.medium])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.service.id, in: sheetZoomNS))   // v3.9.0
+        case .serviceHermes:
+            ServiceControlSheet(service: .hermes)
+                .presentationDetents([.medium])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.serviceHermes.id, in: sheetZoomNS))   // v3.9.0
+        case .disks:
+            DisksSheet(disks: nas.disks)
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.disks.id, in: sheetZoomNS))   // v3.9.0
+        case .docker:
+            DockerSheet()
+                .anchorMenuHost()   // v4.0.105：sheet 内长按站点需要本层宿主（根层 zIndex 4 画不到 sheet 之上）
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.docker.id, in: sheetZoomNS))   // v3.9.0
+        // v3.9.46：三张设备详情弹窗（统一 BoardSheetHeader 头部、统一 medium/large detents、
+        // 统一 zoom 转场 —— 用户要求"弹窗样式统一"）
+        // v3.9.54：卡形换成抄磁盘分区卡（两列网格），**离线实体不再列进来**，
+        // 所以计数文案改成"可用"（口径见 DashboardView.isAvailable）
+        case .lock:
+            HADeviceDetailSheet(title: "门锁",
+                                detail: "\(lockEntities.count) 个可用实体",
+                                entities: lockEntities,
+                                emptyTitle: "门锁现在没有可用实体",
+                                emptySubtitle: "离线实体不列（v3.9.54）；门锁电量来自 "
+                                    + "/api/ha/states（看板 30s 轮询），若刚换过电池或重新配网，"
+                                    + "下拉看板重取一次")
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.lock.id, in: sheetZoomNS))
+        case .temps:
+            HADeviceDetailSheet(title: "各房间温度",
+                                detail: "\(roomTempEntities.count) 个温度计",
+                                entities: roomTempEntities,
+                                emptyTitle: "没有读到温度传感器",
+                                emptySubtitle: "看板卡片只取一个室内温度，这里列全所有 temperature 实体")
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.temps.id, in: sheetZoomNS))
+        case .doorbell:
+            HADeviceDetailSheet(title: "猫眼",
+                                detail: "\(doorbellEntities.count) 个可用实体",
+                                entities: doorbellEntities,
+                                emptyTitle: "没有读到猫眼的实体",
+                                emptySubtitle: "这里只列小白智能猫眼自己的实体（创米插座已排除）；"
+                                    + "画面快照后端未透出，离线实体也不列")
+                .presentationDetents([.medium, .large])
+                .navigationTransition(.zoom(sourceID: DashboardSheet.doorbell.id, in: sheetZoomNS))
+        // v3.9.54：CPU / 内存弹窗已删（用户：只显示卡片，点击不再弹窗）
+        case .weather:
+            // v3.9.25：两页天气弹窗（今天 / 未来 5 天）。默认半屏 medium（用户定稿）；
+            // 保留 .large 作逃生口：第 2 页是纯 VStack（无 ScrollView），小屏若超出一行会被静默裁切。
+            WeatherSheet(mode: .local)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .onAppear { weatherSheetShown = true }
+                .navigationTransition(.zoom(sourceID: DashboardSheet.weather.id, in: sheetZoomNS))
+        }
     }
 
-    private var color: Color {
-        switch status {
-        case .on: .green
-        case .off: .gray
-        case .warn: .orange
+    /// 看板 sheet 关闭后的收尾：刷新天气徽章
+    private func dashboardSheetDismiss() {
+        // v3.9.25：只在**天气弹窗**关闭后刷新徽章（弹窗内换城市写 UserDefaults，此处重读）。
+        // 早先无条件刷新 → 关灯/空调/磁盘/docker 弹窗也各多打一次 /api/weather，
+        // 且 weatherCity 会先被重置回 UserDefaults 原值，城市名会闪一下。
+        if weatherSheetShown {
+            weatherSheetShown = false
+            Task { await loadWeatherWithCity() }
         }
     }
+
+    /// 看板生命周期：首刷全套 + 30s 轮询（隐藏页 task 取消即停）
+    private func dashboardTask() async {
+        guard isActive else { return }   // 隐藏态不启动（首次在非看板 tab 时无空转）
+        // v2.0.86：硬件温度（CPU / NVMe）首屏加载
+        await loadHw()
+        // v3.0.74：从 NAS 加载钉一钉数据
+        await pinStore.loadFromServer()
+        // 首刷全套（首次进入 / 每次切回 task 重启都会执行——等效原 onAppear + Refresh 通知）
+        await refresh()
+        await loadDockerCount()
+        await loadWeatherWithCity()
+        // 30s 自动刷新（v2.0.87c：10→30s，省电省流量，看板数据变化不敏感）
+        // v2.0.133f：仅看板可见时刷——隐藏页轮询会抢 TabView 切页动画帧（isActive 变 false → task 取消即停）
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(30))
+            await refresh()
+            await loadHw()
+        }
+    }
+
 }
 
-struct MeterCard: View {
-    let name: String
-    let icon: String   // v2.0.85c 图标
-    let value: String
-    let sub: String?
-    let ratio: Double
-    let color: Color
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(color)
-                Text(name).font(.system(size: 12)).foregroundStyle(.secondary)
-                Spacer()
-                // 真实状态点：按使用率阈值（<75% 绿 / 75-90% 橙 / >90% 红）
-                Circle()
-                    .fill(ratio > 0.9 ? Color.red : (ratio > 0.75 ? Color.orange : Color.green))
-                    .frame(width: 8, height: 8)
+// MARK: - v4.0.50 启动链类型折叠（防启动期 demangler 递归爆主线程 1MB 栈）
+//
+// 事故与 ChatView 同源（见 ChatView.swift 末段 v4.0.49 复盘）：本页 body 的 mangled 类型名
+// 实测 2033 字符（dSYM 符号表量出）≈ 1.0MB 主线程栈，正好压在崩线附近。危险量是**名字的字符数**，
+// 不是元组嵌套层数 —— body 里内联的每条修饰器（尤其 sheet 的 switch、alert 的按钮闭包）
+// 都会把整棵闭包类型压进父类型名。
+//
+// 修法 = 把 body 里过长的修饰器链折成具名 ViewModifier 分组：父类型名里只剩组名，链在各组
+// 自己的 applyXxx 调用里解析（各自一次 1MB 栈预算）。
+// ⚠️ 视图树、修饰器**种类/数量/顺序/参数**一律逐字未变（等价重构）；谁也不许把这些链再内联回
+//    body —— 改链请改这里的 applyXxx，别动调用点。
+extension DashboardView {
+
+    /// 折叠组 1（5 条修饰器）：滚动定位 / 下拉刷新 / 三张 sheet 通道
+    @MainActor
+    private func applyDashboardScrollChrome<C: View>(to content: C) -> some View {
+        content
+            // v4.0.86 滑动优化：摘掉 `.scrollPosition($scrollPos)` 挂件 —— scrollPos 全文件无读无写
+            //（无任何 scrollTo 调用方），而 ScrollPosition 是无 Equatable 的 struct，滚动中绑定每帧写入
+            // → 无法比对跳过 → 每帧 invalidate 整页 body（与看板 onGeometryChange 无条件写 @State 同族）。
+            // v2.0.86h：Dock 滑动隐藏已删除（从未生效，手动开关替代）
+            // v4.0.x：系统 .refreshable → 自绘液体杯子下拉刷新（用户定案）
+            .pullRefreshCup {
+                await refresh()
             }
-            Text(value).font(.system(size: 18, weight: .bold)).padding(.top, 6)
-            if let sub {
-                Text(sub).font(.system(size: 10)).foregroundStyle(.tertiary).padding(.top, 1)
+            .sheet(item: $activeSheet, onDismiss: dashboardSheetDismiss) { s in
+                sheetContent(for: s)
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color(uiColor: .systemGray5))
-                    Capsule().fill(color).frame(width: geo.size.width * min(max(ratio, 0), 1))
+            // v3.9.40（#15）：卡片编辑器（排序 / 隐藏）
+            .sheet(isPresented: $showCardEditor) {
+                // SR13：`all` 必须传**可见**卡片。原来传 orderedCards（含隐藏项），
+                // 而 init 把 all 整个塞进 `shown` → 隐藏卡片同时出现在「显示中」和「已隐藏」两栏；
+                // 在「显示中」再点一次隐藏，hiddenList 就多一份重复，persist 写出的
+                // orderRaw = shown + hiddenList 也带重复键 → orderedCards 返回重复元素 →
+                // 看板同一张卡片渲染两遍，且 ForEach(id: \.element) 重复 id（SwiftUI 直接告警/错位）。
+                BoardCardEditorSheet(all: visibleCards,
+                                     hidden: orderedCards.filter { hiddenCards.contains($0) })
+            }
+    }
+
+    /// 折叠组 2（5 条修饰器）：3 条 alert + 2 条 confirmationDialog（危险动作方言）
+    @MainActor
+    private func applyDashboardDialogChrome<C: View>(to content: C) -> some View {
+        content
+            // v3.9.21：删除规则确认
+            .alert("删除这条规则？", isPresented: Binding(
+                get: { pendingRuleDelete != nil },
+                set: { if !$0 { pendingRuleDelete = nil } }
+            )) {
+                Button("删除", role: .destructive) {
+                    if let r = pendingRuleDelete { Task { await removeRule(r) } }
+                    pendingRuleDelete = nil
+                }
+                Button("取消", role: .cancel) { pendingRuleDelete = nil }
+            } message: {
+                Text(pendingRuleDelete?.name ?? "")
+            }
+            // v2.0.96：场景执行结果提示
+            .alert("场景执行结果", isPresented: $showSceneResult) {
+                Button("好的", role: .cancel) {}
+            } message: {
+                Text(sceneResult)
+            }
+            // v4.0.102：危险场景执行确认（布防/离家/断电类防误触）—— 同安防卡，从 confirmationDialog
+            // 改为锚定浮层（iPhone 上系统动作表固定从屏幕底部升起，锚不到被点那张场景卡）。
+            // 锚点 = sceneFrames[s.id]（被点那张场景卡的 frame），浮层见 dashboardAnchorMenuLayer。
+            // v4.0.102：安防卡点击布防/撤防的确认 —— 从 confirmationDialog **改为锚定浮层**。
+            // 由头：iPhone 上 confirmationDialog 是系统从**屏幕底部**升起的动作表，锚不到触发卡片，
+            // 用户 2026-10-12 报「看板有些卡片的弹窗没跟着卡片位置弹出，而是统一居中弹出」。
+            // 浮层挂在 dashboardAnchorMenuLayer（整页最外层 —— 挂卡片上会被后面的卡片盖住，见 v4.0.77 教训），
+            // 锚点 = armAnchor（安防卡 frame），「明示后果」那行字改由浮层的 message 档承载。
+            // v3.9.46：布防/撤防的失败回执（原来这类写操作失败只会被 catch 吞掉）
+            .alert("安防操作", isPresented: Binding(get: { !alarmError.isEmpty },
+                                                    set: { if !$0 { alarmError = "" } })) {
+                Button("知道了", role: .cancel) { alarmError = "" }
+            } message: {
+                Text(alarmError)
+            }
+    }
+
+    /// 折叠组 3（5 条修饰器）：栏目卡片拖动反馈链（量高 → 位移 → 放大 → 阴影 → 层级）
+    @MainActor
+    private func applyDashboardCardChrome<C: View>(to content: C, card: BoardCard) -> some View {
+        content
+            // ⚠️ onGeometryChange 必须排在 .offset 之前 —— 它量的是栏目**自然高度**，
+            //    拖动位移不该污染高度（否则落位会拿自己算自己）。
+            //    v4.0.86 滑动优化：**等值守卫**。滚动时每张新进屏的卡都会触发一次上报，
+            //    原来无条件写 @State 字典 → 值没变也 invalidate 整个 body（12 个 AnyView
+            //    全量重跑）→ 滚动掉帧。守卫后只有高度真变了才写（拖动排序依赖它，语义不变）。
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                if sectionHeights[card] != h {
+                    sectionHeights[card] = h
                 }
             }
-            .frame(height: 4)
-            .padding(.top, 7)
-        }
-        .padding(12)
-        // v2.0.83：NAS 面板卡片等高（与 ServiceCard 同高，进度条自适应剩余空间）
-        // v2.0.86b：卡片统一再矮一点
-        .frame(height: 88, alignment: .top)
-        .dashboardCard()
+            // 🚨 只有被拖那张卡会读到 offsetY（三元短路），其余卡每帧不失效 —— 别把 offsetY 提成局部常量
+            .offset(y: dragSession.card == card ? dragSession.offsetY : 0)
+            .scaleEffect(dragSession.card == card ? 1.01 : 1)
+            .shadow(color: .black.opacity(dragSession.card == card ? 0.16 : 0), radius: 14, y: 6)
+            .zIndex(dragSession.card == card ? 1 : 0)
+    }
+
+    @MainActor
+    private struct DashboardScrollChrome: ViewModifier {
+        let host: DashboardView
+
+        func body(content: Content) -> some View { host.applyDashboardScrollChrome(to: content) }
+    }
+
+    @MainActor
+    private struct DashboardDialogChrome: ViewModifier {
+        let host: DashboardView
+
+        func body(content: Content) -> some View { host.applyDashboardDialogChrome(to: content) }
+    }
+
+    @MainActor
+    private struct DashboardCardChrome: ViewModifier {
+        let host: DashboardView
+        let card: BoardCard
+
+        func body(content: Content) -> some View { host.applyDashboardCardChrome(to: content, card: card) }
     }
 }
 
-struct ServiceCard: View {
-    let name: String
-    let icon: String   // v2.0.85c 图标
-    let running: Bool
-    let detail: String
+// MARK: - v4.0.105 看板长按菜单项（系统 .contextMenu → 全局锚定胶囊菜单）
+//
+// 用户口径（2026-10-13）：「长按内容时先把所选内容微缩再抬起，背景高斯模糊变暗，下方弹簧弹出
+// 胶囊式菜单，并覆盖到 app 全局相同行为」。本文件三处长按入口统一走 `anchorLongPressMenu`
+// （一行式修饰器 + 全局宿主，见 Chat/AnchorMenuHost.swift）。
+//
+// 项与图标语义**逐条对齐**原 `Button(role: .destructive)`（标题 / 图标 / destructive 一致），
+// 动作仍由调用点的 onPick 分发（逐字搬原 Button 里的代码）。
+// 文件级函数默认非 MainActor 隔离 —— 这里只构造纯值（无 store / Haptics 调用），无需显式标注。
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(running ? Color.green : Color.red)
-                Text(name).font(.system(size: 12)).foregroundStyle(.secondary)
-                Spacer()
-                Circle().fill(running ? Color.green : Color.red).frame(width: 8, height: 8)
-            }
-            Text(running ? "运行中" : "已停止")
-                .font(.system(size: 14, weight: .bold))
-                .padding(.top, 6)
-            Text(detail).font(.system(size: 10)).foregroundStyle(.tertiary).padding(.top, 1)
-        }
-        .padding(12)
-        // v2.0.83：NAS 面板卡片等高（与 MeterCard 同高）
-        // v2.0.86b：卡片统一再矮一点
-        .frame(height: 88, alignment: .top)
-        .dashboardCard()
-    }
+/// 场景卡长按：删除场景（原 `.contextMenu` 里唯一那项）
+private func sceneCardMenuList() -> [AnchorMenuItem] {
+    [AnchorMenuItem(id: "delete", title: "删除场景", icon: "trash", destructive: true)]
 }
 
-// MARK: - v2.0.87u 天气徽章（右上角小图标 + 温度）
+/// 自动化卡长按：取消自动化
+private func automationCardMenuList() -> [AnchorMenuItem] {
+    [AnchorMenuItem(id: "cancel", title: "取消自动化", icon: "xmark.circle", destructive: true)]
+}
 
-struct WeatherBadge: View {
-    let temp: Double?
-    let code: Int?
-    var city = ""   // v2.0.87ag：具体地点
-
-    /// WMO 天气码 → SF Symbol 图标
-    private var icon: String {
-        guard let c = code else { return "cloud.fill" }
-        switch c {
-        case 0: return "sun.max.fill"
-        case 1: return "sun.min.fill"
-        case 2: return "cloud.sun.fill"
-        case 3: return "cloud.fill"
-        case 45, 48: return "cloud.fog.fill"
-        case 51...67: return "cloud.rain.fill"
-        case 71...77: return "cloud.snow.fill"
-        case 80...82: return "cloud.heavyrain.fill"
-        case 95...99: return "cloud.bolt.rain.fill"
-        default: return "cloud.fill"
-        }
-    }
-
-    private var iconColor: Color {
-        guard let c = code else { return .secondary }
-        switch c {
-        case 0, 1: return .orange
-        case 2: return .yellow
-        case 3: return .secondary
-        case 45, 48: return .gray
-        case 51...82: return .blue
-        case 71...77: return .cyan
-        case 95...99: return .purple
-        default: return .secondary
-        }
-    }
-
-    var body: some View {
-        // v2.0.87x：胶囊下方标注"当前定位"（v2.0.87ab：去掉胶囊内定位图标，更简洁）
-        VStack(spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(iconColor)
-                if let t = temp {
-                    Text(String(format: "%.0f°", t))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
-                } else {
-                    Text("--°")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.1), lineWidth: 0.6))
-            // v2.0.87aj：只显示城市名（去掉"当前定位"前缀）
-            if !city.isEmpty {
-                Text(city)
-                    .font(.system(size: 8.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
+/// 用量卡长按：隐藏此卡片
+private func usageCardMenuList() -> [AnchorMenuItem] {
+    [AnchorMenuItem(id: "hide", title: "隐藏此卡片", icon: "eye.slash", destructive: true)]
 }

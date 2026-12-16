@@ -69,15 +69,20 @@ enum MarkdownRenderer {
                                     .systemFont(ofSize: size, weight: .bold), .label)
             }
         }
-        // 引用：>
+        // 引用：> —— v3.9.58 加竖线标识（原为纯斜体灰字，与正文难区分）；
+        // 连续引用行逐行各带竖线，视觉上连成引用块
         if trimmed.hasPrefix(">") {
-            return renderInline(String(trimmed.dropFirst(1)),
-                                .italicSystemFont(ofSize: baseSize), .secondaryLabel)
+            let body = String(trimmed.dropFirst(1)).trimmingCharacters(in: .whitespaces)
+            return styled("▎ ", .systemFont(ofSize: baseSize, weight: .semibold), .tertiaryLabel)
+                 + renderInline(body, .italicSystemFont(ofSize: baseSize), .secondaryLabel)
         }
-        // 无序列表：- / *
+        // 无序列表：- / * —— v3.9.58 补嵌套缩进（原 trimmed 掉前导空格，二级列表与一级同层级；
+        // 原始行每 2 个前导空格算一层，一层缩 3 个空格宽）
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+            let lead = line.count - line.drop(while: { $0 == " " }).count
+            let indent = String(repeating: "   ", count: lead / 2)
             let body = String(trimmed.dropFirst(2))
-            return styled("•  ", .systemFont(ofSize: baseSize, weight: .bold), .secondaryLabel)
+            return styled(indent + "•  ", .systemFont(ofSize: baseSize, weight: .bold), .secondaryLabel)
                  + renderInline(body, .systemFont(ofSize: baseSize), .label)
         }
         // 有序列表：1. / 1、（使用预编译正则避免每行创建 NSRegularExpression）
@@ -98,13 +103,13 @@ enum MarkdownRenderer {
     }
 
     // MARK: - 预编译正则（避免每行重复创建 NSRegularExpression）
-    /// 行内语法：**加粗** `代码` *斜体* [链接](url)
-    private static let inlineRegex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: #"\*\*.+?\*\*|`[^`]+?`|\*[^*]+?\*|\[[^\]]+\]\([^)]+\)"#)
-    }()
     /// 有序列表行首：1. / 1、/ 12. 等
     private static let orderedListRegex: NSRegularExpression? = {
         try? NSRegularExpression(pattern: #"^\d+[\.、]\s"#)
+    }()
+    /// v3.4.28：裸链接（非 markdown 语法的 http/https/www 直链）
+    private static let bareLinkRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"https?://[^\s<>()\[\]{}"']+|www\.[^\s<>()\[\]{}"']+"#)
     }()
 
     // MARK: - 行内语法：**加粗** `代码` *斜体* [链接](url)
@@ -112,10 +117,47 @@ enum MarkdownRenderer {
     // v4.0 fix：NSMutableAttributedString.append 是摊销 O(1)，替代 AttributedString += 的 O(n) 拷贝；
     // 首次渲染从 O(n²) 降为 O(n)（n = 行内文本字符数）
     private static func renderInline(_ text: String, _ font: UIFont, _ color: UIColor) -> AttributedString {
-        let ns = text as NSString
-        guard let re = inlineRegex else {
+        // v4.0.149：行内语法交给系统 markdown 解析器（`AttributedString(markdown:)`）。
+        // 换掉原来「一条正则 + 手切区间」的实现，修掉三类确定性缺陷：
+        //   ① 不支持嵌套（`**粗 *斜***` 只认外层）；
+        //   ② 不认转义（正文里的 `\*` 会被当成斜体标记）；
+        //   ③ 正文里成对的星号（`a * b * c`）会被误判成斜体。
+        // 解析结果里的 `inlinePresentationIntent` 只用来定字体（粗/斜/等宽），配色与裸链识别仍走自家口径。
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible)
+        let parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        let out = NSMutableAttributedString()
+        for run in parsed.runs {
+            let slice = String(parsed[run.range].characters)
+            guard !slice.isEmpty else { continue }
+            if let url = run.link {
+                out.append(NSAttributedString(linkText(slice, url.absoluteString, font)))
+                continue
+            }
+            var f = font
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.stronglyEmphasized) {
+                    f = UIFont.systemFont(ofSize: font.pointSize, weight: .bold)
+                } else if intent.contains(.emphasized) {
+                    f = UIFont.italicSystemFont(ofSize: font.pointSize)
+                } else if intent.contains(.code) {
+                    f = UIFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                }
+            }
+            out.append(NSAttributedString(renderPlainWithLinks(slice, f, color)))
+        }
+        return AttributedString(out)
+    }
+
+    // MARK: - v3.4.28 裸链接识别
+
+    /// 普通文本渲染 + 裸链接识别（http/https/www 直链 → 蓝色下划线可点击）
+    private static func renderPlainWithLinks(_ text: String, _ font: UIFont, _ color: UIColor) -> AttributedString {
+        guard let re = bareLinkRegex, !text.isEmpty else {
             return styled(text, font, color)
         }
+        let ns = text as NSString
         let out = NSMutableAttributedString()
         var pos = 0
         for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -124,34 +166,38 @@ enum MarkdownRenderer {
                 out.append(NSAttributedString(string: ns.substring(with: NSRange(location: pos, length: r.location - pos)),
                                               attributes: [.font: font, .foregroundColor: color]))
             }
-            let token = ns.substring(with: r)
-            if token.hasPrefix("**"), token.hasSuffix("**") {
-                out.append(NSAttributedString(string: String(token.dropFirst(2).dropLast(2)),
-                                              attributes: [.font: UIFont.systemFont(ofSize: font.pointSize, weight: .bold),
-                                                           .foregroundColor: color]))
-            } else if token.hasPrefix("`"), token.hasSuffix("`") {
-                out.append(NSAttributedString(string: String(token.dropFirst().dropLast()),
-                                              attributes: [.font: UIFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular),
-                                                           .foregroundColor: color]))
-            } else if token.hasPrefix("*"), token.hasSuffix("*") {
-                out.append(NSAttributedString(string: String(token.dropFirst().dropLast()),
-                                              attributes: [.font: UIFont.italicSystemFont(ofSize: font.pointSize),
-                                                           .foregroundColor: color]))
-            } else if token.hasPrefix("[") {
-                // [text](url) → 蓝色文本
-                let body = String(token.dropFirst().dropLast())
-                if let close = body.range(of: "](") {
-                    out.append(NSAttributedString(string: String(body[..<close.lowerBound]),
-                                                  attributes: [.font: font, .foregroundColor: UIColor.systemBlue]))
-                }
+            var urlStr = ns.substring(with: r)
+            // 尾部标点剥离（中文句读/英文句号常紧跟链接，属句子而非 URL）
+            while let last = urlStr.last, ".,;!?。，；！？）】》".contains(last) {
+                urlStr.removeLast()
             }
-            pos = r.location + r.length
+            let trimmedLen = urlStr.count
+            if trimmedLen > 0 {
+                out.append(NSAttributedString(linkText(urlStr, urlStr, font)))
+                pos = r.location + trimmedLen
+            } else {
+                pos = r.location
+            }
         }
         if pos < ns.length {
             out.append(NSAttributedString(string: ns.substring(from: pos),
                                           attributes: [.font: font, .foregroundColor: color]))
         }
         return AttributedString(out)
+    }
+
+    /// 链接统一样式：蓝色 + 下划线 + .link 属性（SwiftUI Text 可点 / UITextView dataDetector 兜底）
+    private static func linkText(_ label: String, _ urlStr: String, _ font: UIFont) -> AttributedString {
+        var full = urlStr
+        if !full.contains("://") { full = "https://" + full }
+        var attr = AttributedString(label)
+        attr.font = .systemFont(ofSize: font.pointSize)
+        attr.foregroundColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(red: 0.878, green: 0.541, blue: 0.388, alpha: 1)
+            : UIColor(red: 0.702, green: 0.290, blue: 0.157, alpha: 1) }   // Muse 陶土链接色（与 BrandColor 同值）
+        attr.underlineStyle = .single
+        if let u = URL(string: full) { attr.link = u }
+        return attr
     }
 
     private static func styled(_ s: String, _ font: UIFont, _ color: UIColor) -> AttributedString {
@@ -164,13 +210,17 @@ enum MarkdownRenderer {
         return AttributedString(ns)
     }
 
-    // MARK: - v3.0.27 大纲导航：提取 Markdown 标题
+    // MARK: - v3.0.27 章节列表：提取 Markdown 标题（供章节列表弹窗静态展示）
 
     struct TOCItem: Identifiable {
         let id = UUID()
         let level: Int       // 1 = #, 2 = ##, 3 = ###
         let title: String
-        let lineIndex: Int   // 在原文中的行号（0-based）
+        let lineIndex: Int   // 在该段 Markdown 原文中的行号（0-based）
+        // v3.9.41：所属消息在 `chat.messages`（**全角色**）里的下标，供章节列表点击导航用。
+        // 必须由调用方逐条消息抽取时打上：`lineIndex` 只是文本内行号，跟消息下标没有对应关系
+        // （此前就是拿它直接索引 messages 导致跳错）。`var` + 默认值才能留在成员初始化器里。
+        var msgIndex: Int = -1
     }
 
     /// 从 Markdown 文本中提取标题列表（# / ## / ###）

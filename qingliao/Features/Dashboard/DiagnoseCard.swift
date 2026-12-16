@@ -46,69 +46,79 @@ struct DiagnoseCard: View {
                     ProgressView()
                         .tint(Color.accentColor)
                     Text("体检中…")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: Typography.body, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, Spacing.sm)
             } else if !error.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "xmark.octagon.fill")
                         .foregroundStyle(.red)
                     Text(error)
-                        .font(.system(size: 14))
+                        .font(.system(size: Typography.body))
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, Spacing.sm)
+                // SR14：错误态原来没有任何出口——onRun 只挂在「未体检」和「已完成」两个分支里，
+                // 一次失败（后端重启/超时）后卡片永久停在红叉上，只能退出看板重进。
+                Button {
+                    onRun()
+                } label: {
+                    Label("重试", systemImage: "arrow.clockwise")
+                        .font(.system(size: Typography.subhead, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
             } else if items.isEmpty {
                 Button {
                     onRun()
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "stethoscope.circle.fill")
-                            .font(.system(size: 26))
+                            .font(.system(size: Typography.display))
                             .foregroundStyle(LinearGradient(colors: [.blue, .indigo, .pink],
                                                             startPoint: .topLeading, endPoint: .bottomTrailing))
                         VStack(alignment: .leading, spacing: 2) {
                             Text("一键体检")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: Typography.body, weight: .semibold))
                                 .foregroundStyle(.primary)
                             Text("检查服务 / 磁盘 / 容器 / 负载 / 内存 / 温度")
-                                .font(.system(size: 12))
+                                .font(.system(size: Typography.subhead))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: Typography.subhead, weight: .semibold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, Spacing.xs)
                 }
                 .buttonStyle(.plain)
             } else {
                 // 已完成：等级行
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+                    withAnimation(Motion.snap) { expanded.toggle() }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: iconName)
-                            .font(.system(size: 22))
+                            .font(.system(size: Typography.titleXL))
                             .foregroundStyle(tint)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(level == "ok" ? "设备状态良好" : (level == "warn" ? "有需要留意的项" : "有异常需要处理"))
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: Typography.body, weight: .semibold))
                                 .foregroundStyle(.primary)
                             Text(summary)
-                                .font(.system(size: 11))
+                                .font(.system(size: Typography.caption))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: Typography.subhead, weight: .semibold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, Spacing.xxs)
                 }
                 .buttonStyle(.plain)
 
@@ -122,20 +132,16 @@ struct DiagnoseCard: View {
                     onRun()
                 } label: {
                     Label("重新体检", systemImage: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: Typography.subhead, weight: .medium))
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
-        )
+        .padding(.horizontal, Spacing.xxl)
+        .padding(.vertical, Spacing.xl)
+        // v4.0.120：手搓实色底并入全站卡面出口（淡彩玻璃 + 圆角 22）
+        .pastelCard(cornerRadius: Radius.hero)
     }
 }
 
@@ -158,22 +164,22 @@ struct DiagnoseRow: View {
                     .fill(tint)
                     .frame(width: 8, height: 8)
                 Text(item.name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: Typography.subhead, weight: .medium))
                     .foregroundStyle(.primary)
                 Spacer()
                 Text(item.detail)
-                    .font(.system(size: 12))
+                    .font(.system(size: Typography.subhead))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)
             }
             if item.status != "ok" && !item.advice.isEmpty {
                 Text("💡 " + item.advice)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: Typography.caption))
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 16)
+                    .padding(.leading, Spacing.section)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, Spacing.xs)
     }
 }

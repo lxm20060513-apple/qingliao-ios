@@ -202,10 +202,12 @@ struct OrbCanvasView: View {
     var opts: OrbOpts = OrbOpts()
     // v3.0.17：可传彩色粒子（按 dot 索引循环取色、保留深度 alpha；nil = 默认灰白按深浅色适配）
     var dotColors: [Color]? = nil
+    /// v3.9.1：帧率可调——原来写死 30fps，导致 dock 空闲传 fps:15 只省了外层光晕，最贵的 Canvas 层仍 30fps
+    var fps: Double = 30
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let schedule: AnimationTimelineSchedule = .animation(minimumInterval: 1.0 / 30.0)
+        let schedule: AnimationTimelineSchedule = .animation(minimumInterval: 1.0 / fps)
         TimelineView(schedule) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let speed: CGFloat = mode == .orbits ? 1.885 : 3.24
@@ -230,17 +232,3 @@ struct OrbCanvasView: View {
     }
 }
 
-// MARK: - 预设（64px 版本）
-
-extension OrbOpts {
-    static let orbits64 = OrbOpts(
-        orbitN: 12, ghostN: 40, ghostR: 0.9, ghostA: 0.5,
-        particles: 3, partR: 1.2, partRDepth: 1.6,
-        rsPow: 0.6, rMin: 0.3
-    )
-    static let ring64 = OrbOpts(
-        ghostN: 150, lanes: 5, segs: 88, faceOn: 1,
-        rBase: 1.1, rDepth: 1.7, wobMul: 0.368, bandMul: 3.627, spin: 0,
-        rsPow: 0.6, rMin: 0.3
-    )
-}
