@@ -1,255 +1,101 @@
 import Foundation
-import Security
 
-// MARK: - v3.0 云端模式配置（无本地服务器用户）
+// MARK: - 模型能力配置（v3.9.28：云端模式已整体移除，本文件只留本地模式依赖的四块）
+//
+// 历史：这里曾是 v3.0 云端模式（直连大模型 API）的配置中心（QingliaoMode/厂商预设/Keychain）。
+// 云端移除后保留的都是**本地模式仍在用**的功能：
+//   1) 视觉能力判定（modelSupportsVision / providerDeniesVision / effectiveVisionModel）
+//   2) 视觉模型自动切换配置（qingliao_vision_* 键）
+//   3) TTS 引擎配置（走 NAS 后端 /api/tts，非云端直连）
+//   4) 防复读强模型表（isStrongModel，与后端 _is_strong_model 同规则）
+//
+// 保留 `CloudConfig` 命名（enum 静态命名空间），让 40+ 处调用方（视觉闸门/设置页/SpeechManager）
+// 零改动——只删实现，不动接口。
 
-/// 模式：本地 AI（走自家 NAS 后端）/ 云端 AI（直连大模型 API）
-enum QingliaoMode: String {
-    case local = "local"     // 2.0 现有模式：连 NAS 后端
-    case cloud = "cloud"     // 3.0 新模式：直连 OpenAI 兼容端点
-}
+enum CloudConfig {
+    // MARK: - 视觉能力判定
 
-/// 云端模型厂商预设（OpenAI 兼容端点）
-struct CloudProviderPreset: Identifiable {
-    let id: String           // 内部 id（也作 UserDefaults key 后缀）
-    let name: String         // 显示名
-    let baseURL: String      // 默认 base_url
-    let defaultModel: String // 默认模型
-    let apiKeyHint: String   // key 格式提示
-    var supportsVision: Bool = false   // v3.0.4：默认模型是否支持视觉
-    var keyless: Bool = false           // v3.0.57：keyless 免费档（无需 apiKey）
+    /// 按模型名 + provider 判断是否视觉模型。
+    /// v3.9.26：provider 已纳入判定 —— 通用表只认模型名，同名模型在不同 provider 下能力可能不同，
+    ///   反例收敛在 `visionDeniedPairs`。
+    static func modelSupportsVision(_ model: String, provider: String? = nil) -> Bool {
+        let m = model.lowercased()
+        // provider 级反例优先：同名不同能力（实测该 provider 下无视觉）→ 强制 false，不再看通用表
+        if let p = provider?.lowercased(), !p.isEmpty, visionDeniedPairs.contains("\(p)/\(m)") {
+            return false
+        }
+        return modelSupportsVisionByName(m)
+    }
 
-    /// 预置厂商列表（可扩展：插件/未来版本可追加自定义 preset）
-    static let presets: [CloudProviderPreset] = [
-        CloudProviderPreset(id: "deepseek", name: "DeepSeek",
-                            baseURL: "https://api.deepseek.com/v1",
-                            defaultModel: "deepseek-chat",
-                            apiKeyHint: "sk-..."),
-        CloudProviderPreset(id: "kimi", name: "Kimi (Moonshot)",
-                            baseURL: "https://api.moonshot.cn/v1",
-                            defaultModel: "moonshot-v1-8k",
-                            apiKeyHint: "sk-..."),
-        CloudProviderPreset(id: "glm", name: "智谱 GLM",
-                            baseURL: "https://open.bigmodel.cn/api/paas/v4",
-                            defaultModel: "glm-4-flash",
-                            apiKeyHint: "从智谱开放平台获取"),
-        CloudProviderPreset(id: "minimax", name: "MiniMax",
-                            baseURL: "https://api.minimax.chat/v1",
-                            defaultModel: "MiniMax-Text-01",
-                            apiKeyHint: "从 MiniMax 开放平台获取"),
-        CloudProviderPreset(id: "openai", name: "OpenAI",
-                            baseURL: "https://api.openai.com/v1",
-                            defaultModel: "gpt-4o-mini",
-                            apiKeyHint: "sk-...",
-                            supportsVision: true),   // v3.0.4：gpt-4o 系列支持视觉
-        // v3.0.4：商汤日日新 SenseNova（Token Plan 免费，OpenAI 兼容）
-        // 模型列表（fetchModels 动态拉）：sensenova-6.7-flash-lite / deepseek-v4-flash /
-        // glm-5.2 / sensenova-u1-fast / sensenova-6.8-flash-lite
-        CloudProviderPreset(id: "sensenova", name: "SenseNova(商汤)",
-                            baseURL: "https://token.sensenova.cn/v1",
-                            defaultModel: "deepseek-v4-flash",
-                            apiKeyHint: "sensenova.cn 控制台获取"),
-        // v3.0.44：小米 MiMo Token 计划（token-plan-cn.xiaomimimo.com）
-        // ⚠️ 模型名必须是网关支持的（mimo-v2.5 系）；填 MiMo-7B-RL 这类会 401/400（已实踩）
-        CloudProviderPreset(id: "mimo", name: "小米 MiMo",
-                            baseURL: "https://token-plan-cn.xiaomimimo.com/v1",
-                            defaultModel: "mimo-v2.5",
-                            apiKeyHint: "米家/小米开放平台 Token 计划获取 (tp-...)"),
-        // v3.0.57：OpenCode 免费档（keyless，免任何 Key）——Hermes 内置 opencode-free
-        CloudProviderPreset(id: "opencode-free", name: "OpenCode 免费(免Key)",
-                            baseURL: "https://opencode.ai/zen/v1", defaultModel: "nemotron-3.5-lightning-free",
-                            apiKeyHint: "免 Key（Hermes keyless 免费档）", keyless: true),
-        CloudProviderPreset(id: "custom", name: "自定义 (OpenAI 兼容)",
-                            baseURL: "",
-                            defaultModel: "",
-                            apiKeyHint: "任意 OpenAI 兼容服务"),
+    /// 已知「同名但该 provider 下无视觉」的精确反例表。
+    ///
+    /// 依据 = 2026-09-27 用「上红下蓝 64x64 素图」逐个 provider+model 实测（识别题「上下两半分别什么颜色」）：
+    ///   opencode-apple/deepseek-v4.1-flash → 「红色，蓝色」✅ **有视觉**
+    ///   opencode-apple/deepseek-v4-flash    → HTTP 400 "Model only supports text input"（硬拒图）
+    ///   opencode-apple/deepseek-v4-pro      → 「无法查看图片」（图被吞，静默丢图）
+    ///   deepseek(官方)/deepseek-v4-flash    → 「红色，蓝色」✅ **有视觉**
+    ///   deepseek(官方)/deepseek-flash       → 「红色，蓝色」✅
+    ///   deepseek(官方)/deepseek-v4-pro      → 「无法查看图片」（静默丢图）
+    ///   opencode-apple/kimi-k3、mimo-v2.5   → ✅ 有视觉
+    ///
+    /// ⚠️ v3.9.95 血泪：同名模型在**不同 provider 下能力相反**已不是个别现象，而是常态。
+    /// 此前这张表只有 2 条 sensenova 反例，且通用表按模型名硬判
+    /// （`m == "deepseek-v4-flash"` → true），于是 opencode-apple 的 v4.1-flash（有视觉）
+    /// 完全不匹配 → 判 false → **App 在发送前就把图降级成 [图片] 文本**，模型压根没机会看图。
+    /// 用户侧表现就是「图片没传过来」。所以：凡 deepseek 系一律走 provider 级判定，不再按名字猜。
+    ///
+    /// 命中即判「无视觉」→ 图降级为 [图片] 文本（不会静默丢图）。
+    /// 新增条目必须**实测过**该 provider 下的该模型，别照官方文档推断。
+    private static let visionDeniedPairs: Set<String> = [
+        // 商汤：带图 200 但内容为空 / 模型回「您未提供图片」（2026-09-15 实测）
+        "sensenova/deepseek-v4-flash",
+        "sensenova/glm-5.2",
+        // opencode-apple：实测硬拒图或静默吞图
+        "opencode-apple/deepseek-v4-flash",
+        "opencode-apple/deepseek-v4-pro",
+        "opencode/deepseek-v4-flash",
+        "opencode/deepseek-v4-pro",
+        // deepseek 官方：v4-pro 静默吞图（flash 系官方通路有视觉，不列入）
+        "deepseek/deepseek-v4-pro",
+        "deepseek/deepseek-chat",
     ]
-}
 
-/// 云端配置（单个厂商连接信息）
-struct CloudProviderConfig: Codable, Identifiable {
-    var providerID: String      // 对应 preset id 或 "custom"
-    var name: String
-    var baseURL: String
-    var apiKey: String
-    var model: String
-    var supportsVision: Bool = false   // v3.0.4：是否支持视觉（图片降级判断）
-    var keyless: Bool = false           // v3.0.57：keyless 免费档（无需 apiKey）
-
-    var id: String { providerID }   // v3.0: ForEach 需要 Identifiable
-}
-
-/// 云端配置存储（UserDefaults + Keychain）
-/// - 配置列表存 UserDefaults（不含 key）
-/// - api_key 存 Keychain（勿落 UserDefaults，防明文泄露）
-@MainActor
-@Observable
-final class CloudConfig {
-    static let shared = CloudConfig()
-
-    /// 当前模式（本地 AI / 云端 AI）
-    var mode: QingliaoMode {
-        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "qingliao_mode") }
+    /// provider 反例命中即判「无视觉」。
+    ///
+    /// 单独暴露的原因：发送闸门**必须先查它、再读其他持久化判据**。
+    /// 存量落盘的判据可能是旧逻辑写下的错误值，若先被它短路，反例永远修不到。
+    static func providerDeniesVision(model: String, provider: String?) -> Bool {
+        guard let p = provider?.lowercased(), !p.isEmpty else { return false }
+        return visionDeniedPairs.contains("\(p)/\(model.lowercased())")
     }
 
-    /// 已保存的厂商配置（不含 key，key 在 Keychain）
-    private(set) var providers: [CloudProviderConfig] = []
-
-    /// 当前选中的厂商 id
-    var activeProviderID: String {
-        didSet { UserDefaults.standard.set(activeProviderID, forKey: "qingliao_cloud_provider") }
+    /// 主模型 + provider 的**统一取源**。
+    ///
+    /// 视觉的判定与展示都必须从这里取，禁止各处自己读 UserDefaults（会各说各话）。
+    /// 默认值必须与 ChatView 的 @AppStorage("qingliao_model") 一致（"deepseek-v4-flash"）：
+    /// 从没在模型管理里挑过模型的用户也按真实默认模型判视觉（v3.9.26 fix）。
+    static var mainModelAndProvider: (model: String, provider: String) {
+        let d = UserDefaults.standard
+        return (d.string(forKey: "qingliao_model") ?? "deepseek-v4-flash",
+                d.string(forKey: "qingliao_provider") ?? "opencode")
     }
 
-    private let defaults = UserDefaults.standard
-    private let providersKey = "qingliao_cloud_providers"
-    private let keychainPrefix = "qingliao_cloud_key_"
-
-    init() {
-        mode = QingliaoMode(rawValue: UserDefaults.standard.string(forKey: "qingliao_mode") ?? "") ?? .local
-        activeProviderID = UserDefaults.standard.string(forKey: "qingliao_cloud_provider") ?? ""
-        loadProviders()
-        // 无厂商时预置一个 DeepSeek 空配置，方便首次进入
-        if providers.isEmpty {
-            let p = CloudProviderPreset.presets[0]
-            providers.append(CloudProviderConfig(providerID: p.id, name: p.name,
-                                                 baseURL: p.baseURL, apiKey: "", model: p.defaultModel))
-            saveProviders()
-            activeProviderID = p.id
-        }
-    }
-
-    var isCloudMode: Bool { mode == .cloud }
-
-    /// 切换模式（云端→本地 或反之）
-    func setMode(_ m: QingliaoMode) { mode = m }
-
-    /// 当前生效的云端配置（含 Keychain key）
-    var activeConfig: CloudProviderConfig? {
-        guard let idx = providers.firstIndex(where: { $0.providerID == activeProviderID }) else { return nil }
-        var c = providers[idx]
-        c.apiKey = keychainRead(keychainPrefix + c.providerID)
-        return c
-    }
-
-    // MARK: - 厂商配置 CRUD
-
-    func saveProvider(_ c: CloudProviderConfig) {
-        if let idx = providers.firstIndex(where: { $0.providerID == c.providerID }) {
-            providers[idx] = c
-        } else {
-            providers.append(c)
-        }
-        if !c.apiKey.isEmpty {
-            keychainWrite(keychainPrefix + c.providerID, c.apiKey)
-        }
-        saveProviders()
-    }
-
-    func removeProvider(id: String) {
-        providers.removeAll { $0.providerID == id }
-        keychainDelete(keychainPrefix + id)
-        saveProviders()
-        if activeProviderID == id {
-            activeProviderID = providers.first?.providerID ?? ""
-        }
-    }
-    /// v3.0.57：确保 opencode-free keyless 免费档已在 providers 并置为 active（无则从 preset 添加）
-    @discardableResult
-    func activateFreeProvider() -> CloudProviderConfig? {
-        guard let pre = CloudProviderPreset.presets.first(where: { $0.keyless }) else { return nil }
-        var cfg = providers.first(where: { $0.providerID == pre.id })
-        if cfg == nil {
-            cfg = CloudProviderConfig(providerID: pre.id, name: pre.name,
-                                      baseURL: pre.baseURL, apiKey: "", model: pre.defaultModel,
-                                      supportsVision: pre.supportsVision, keyless: true)
-            providers.append(cfg!)
-            saveProviders()
-        }
-        activeProviderID = pre.id
-        return cfg
-    }
-
-
-    /// 校验云端配置是否可用（登录/聊天前）
-    var isConfigured: Bool {
-        guard let c = activeConfig, !c.baseURL.isEmpty, !c.model.isEmpty else { return false }
-        // v3.0.57：keyless 免费档（opencode-free）无需 apiKey
-        if c.keyless { return true }
-        guard !c.apiKey.isEmpty else { return false }
-        return true
-    }
-
-    // MARK: - 私有
-
-    private func loadProviders() {
-        if let data = defaults.data(forKey: providersKey),
-           let list = try? JSONDecoder().decode([CloudProviderConfig].self, from: data) {
-            // v3.0.5 review fix：从 UserDefaults 取出一律视为无 key（key 只在 Keychain），
-            providers = list.map { var c = $0; c.apiKey = ""; return c }
-        }
-    }
-
-    private func saveProviders() {
-        // v3.0.5 review fix（安全）：落盘前清空 apiKey——key 只存 Keychain，UserDefaults 绝不落明文
-        let sanitized = providers.map { var c = $0; c.apiKey = ""; return c }
-        if let data = try? JSONEncoder().encode(sanitized) {
-            defaults.set(data, forKey: providersKey)
-        }
-    }
-
-    private func keychainWrite(_ key: String, _ value: String) {
-        guard !value.isEmpty else { return }
-        let data = Data(value.utf8)
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.qingliao.app.cloud",
-            kSecAttrAccount as String: key,
-        ]
-        let update: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        ]
-        let status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = base
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            SecItemAdd(add as CFDictionary, nil)
-        }
-    }
-
-    private func keychainRead(_ key: String) -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.qingliao.app.cloud",
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    private func keychainDelete(_ key: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.qingliao.app.cloud",
-            kSecAttrAccount as String: key,
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-
-    /// v3.0.5 review fix：按模型名判断是否视觉模型（切模型后实时更新，避免预设默认模型脱钩）
-    /// v3.0.32 fix：minimax-m3 / glm-5.x 误判为不支持视觉 → 发图被视觉模型顶替
-    /// （用户主模型选 M3/GLM-5 却生效视觉模型）——判定补全：minimax 全系 + glm-5 全系
-    /// 命中特征：gpt-4o / gpt-5 / -vision / -o（omni）/ 多模态 / minimax（M 系列全系）/ glm-4v / glm-5.x / u1 / flash-lite(部分)
-    static func modelSupportsVision(_ model: String) -> Bool {
+    /// 纯模型名判定（通用表）。
+    /// ⚠️ 新代码请优先用 `modelSupportsVision(_:provider:)` —— 只看模型名会漏掉同名不同能力的 provider。
+    /// 保留为独立函数是为了让真值表能分别验证「通用表」与「provider 反例」两层。
+    /// 命中特征：gpt-4o / gpt-5 / -vision / omni / multimodal / minimax 全系 / glm-4v / glm-5 全系 /
+    /// mimo 全系（V2.5 原生多模态）/ u1 / flash-lite(部分) / step 系 / DeepSeek flash 系。
+    static func modelSupportsVisionByName(_ model: String) -> Bool {
         let m = model.lowercased()
         if m.contains("gpt-4o") || m.contains("gpt-5") || m.contains("vision")
             || m.contains("-omni") || m.contains("omni") || m.contains("multimodal")
-            || m.contains("u1") || m.contains("glm-4v") || m.contains("flash-lite") {
+            || m.contains("u1") || m.contains("glm-4v") || m.contains("flash-lite")
+            || m.contains("step") || m.contains("stepfun") {
+            return true
+        }
+        // v3.9.95：K 系全系实测有视觉（opencode-apple/kimi-k3 用素图答「红色 蓝色」✅）。
+        // 此前表里**一个 kimi 都没有** → 选 Kimi 的用户发图恒被降级成 [图片]，同样表现为「图片没传过来」。
+        if m.contains("kimi") {
             return true
         }
         // MiniMax M 系列（M1/M2/M2.x/M3 等）全系支持多模态视觉
@@ -260,12 +106,23 @@ final class CloudConfig {
         if m.contains("glm-5") {
             return true
         }
+        // MiMo-V2.5 原生多模态（支持文本/图片/视频/音频）
+        if m.contains("mimo") {
+            return true
+        }
+        // ⚠️ v3.9.95：**deepseek 系一律不按名字猜**。
+        // 实测同名跨 provider 结论相反：deepseek-v4-flash 在 deepseek 官方有视觉、在 opencode-apple 硬拒图；
+        // deepseek-v4.1-flash 只在 opencode-apple 有视觉、旧表压根不认这个名（→ 判 false → 图被降级）。
+        // 统一交给 provider 级判定（modelSupportsVision(_:provider:) 查 visionDeniedPairs），
+        // 查不到反例的 deepseek 系按**官方同名能力**保守给 true；确知无视觉的都已进反例表。
+        if m.hasPrefix("deepseek-") {
+            return !m.contains("-v4-pro") && m != "deepseek-chat"
+        }
         return false
     }
 
-    // MARK: - v3.0.10 本地视觉模型配置
+    // MARK: - 视觉模型自动切换配置
 
-    /// 本地模式视觉模型 UserDefaults key
     private static let visionModelKey = "qingliao_vision_model"
     private static let visionProviderKey = "qingliao_vision_provider"
     private static let visionEnabledKey = "qingliao_vision_fallback"
@@ -300,7 +157,7 @@ final class CloudConfig {
         UserDefaults.standard.set(enabled, forKey: visionEnabledKey)
     }
 
-    /// v3.0.10：判断发送图片时应使用哪个模型
+    /// 判断发送图片时应使用哪个模型
     /// - 如果主模型支持视觉 → 返回 nil（用主模型）
     /// - 如果主模型不支持视觉且配置了视觉模型 → 返回视觉模型
     /// - 否则 → 返回 nil（降级为文本，保持现有行为）
@@ -308,12 +165,13 @@ final class CloudConfig {
         guard visionFallbackEnabled else { return nil }
         guard let visionModel = localVisionModel, !visionModel.isEmpty else { return nil }
         // 如果主模型已支持视觉，无需切换
-        let mainModel = UserDefaults.standard.string(forKey: "qingliao_model") ?? ""
-        if modelSupportsVision(mainModel) { return nil }
+        let main = mainModelAndProvider
+        if modelSupportsVision(main.model, provider: main.provider) { return nil }
         return (visionModel, localVisionProvider)
     }
 
     // MARK: - v3.0.68 语音引擎（TTS）配置 —— 总开关 + 模型 + 音色
+    // 走 NAS 后端 /api/tts，与已移除的云端直连无关；本地模式核心功能，保留。
 
     private static let ttsEnabledKey = "qingliao_tts_enabled"
     private static let ttsProviderKey = "qingliao_tts_provider"
@@ -324,7 +182,7 @@ final class CloudConfig {
     private static let ttsDefaultModel = "mimo-v2.5-tts"
     private static let ttsDefaultVoice = "mimo_default"
 
-    /// TTS 总开关（默认关 = 用系统 AVSpeechSynthesizer；开 = 用云端神经 TTS）
+    /// TTS 总开关（默认开 = 用后端神经 TTS；关 = 用系统 AVSpeechSynthesizer）
     static var ttsEnabled: Bool {
         UserDefaults.standard.object(forKey: ttsEnabledKey) as? Bool ?? true   // v3.0.78：默认开启大模型 TTS
     }
@@ -350,10 +208,11 @@ final class CloudConfig {
         UserDefaults.standard.set(voice, forKey: ttsVoiceKey)
     }
 
-    /// v3.0.68：支持 TTS 的模型列表（可扩展，新增 TTS 模型只需追加此数组）
+    /// 支持 TTS 的模型列表（可扩展，新增 TTS 模型只需追加此数组）
     private static let _ttsSupported: [(provider: String, model: String, label: String)] = [
         ("xiaomi", "mimo-v2.5-tts", "小米 MiMo"),
         ("zai", "glm-tts", "智谱 GLM"),
+        ("stepfun", "stepaudio-2.5-tts", "阶跃 StepAudio"),
     ]
     /// 公开访问器（供 UI 动态读取，未来支持插件追加）
     static var ttsSupported: [(provider: String, model: String, label: String)] {
@@ -370,10 +229,19 @@ final class CloudConfig {
     static let zaiTtsVoices: [(name: String, id: String)] = [
         ("女声", "female"), ("男声", "male"),
     ]
+    /// v3.5.x：阶跃 StepAudio 2.5 TTS 预置音色（voice id 已实测 200）
+    static let stepfunTtsVoices: [(name: String, id: String)] = [
+        ("磁性男声", "cixingnansheng"), ("温柔男声", "wenrounansheng"),
+        ("气质温婉（女）", "elegantgentle-female"), ("活力轻快（女）", "livelybreezy-female"),
+    ]
 
     /// 按模型返回音色列表
     static func ttsVoicesFor(provider: String, model: String) -> [(name: String, id: String)] {
-        provider == "zai" ? zaiTtsVoices : xiaomiTtsVoices
+        switch provider {
+        case "zai": return zaiTtsVoices
+        case "stepfun": return stepfunTtsVoices
+        default: return xiaomiTtsVoices
+        }
     }
     /// 按 provider/model 过滤支持 TTS 的模型（allProviders 传入）——只显示已同步到模型列表（=配置了 key）的，防选了但调用失败
     static func ttsModelOptions(from providers: [(id: String, models: [String])]) -> [(provider: String, model: String, label: String)] {
@@ -381,5 +249,20 @@ final class CloudConfig {
         return ttsSupported.filter { opt in
             configured.contains { $0.id == opt.provider && $0.models.contains(opt.model) }
         }
+    }
+
+    // MARK: - v3.9.15 防复读闸门：强模型豁免「断种子」占位
+
+    /// **必须与后端 `stream_api._is_strong_model` 完全一致**——两侧规则不一致就是事故：
+    /// 弱模型（如 mimo-v2.5）看到历史里的完整长回复会整段照抄，需要占位断掉续写种子；
+    /// 强模型（deepseek/step-*/gpt-5/claude/glm-5）需要完整语义上下文才能把用户的**短追问**
+    /// （「不用」「为什么回答两次」）对号入座，压掉它上一条回答＝失忆 → 重跑上一轮任务。
+    /// 实证 2026-09-13：App 无条件压占位，用户一句「不用」被回了三份 NAS 内存诊断。
+    static func isStrongModel(provider: String, model: String) -> Bool {
+        let p = provider.lowercased()
+        let m = model.lowercased()
+        if p == "deepseek" || p == "stepfun" { return true }
+        for pre in ["deepseek", "step", "gpt-5", "claude", "glm-5"] where m.hasPrefix(pre) { return true }
+        return false
     }
 }
