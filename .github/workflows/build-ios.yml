@@ -5,6 +5,8 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+    - 'muse-style-ui'
 
 permissions:
   contents: write
@@ -14,7 +16,7 @@ jobs:
     # v2.0.53：改回 macos-latest（Xcode 26，xcodegen 生成格式兼容）。
     # 之前 0 steps 失败其实是 private 仓库额度耗尽，不是 runner 故障；
     # macos-14 是 Xcode 15.4 读不了 xcodegen 2.45 生成的项目（Unable to read project）
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -52,11 +54,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create qingliao-ipa-2 build/qingliao-2.0-unsigned.ipa \
+          gh release create qingliao-ipa-verify build/qingliao-2.0-unsigned.ipa \
             --repo ${{ github.repository }} \
             --title "轻聊 2.0 IPA (native, unsigned)" \
             --notes "原生 SwiftUI · iOS 27 液态玻璃 · SideStore 导入安装" \
-            || gh release upload qingliao-ipa-2 build/qingliao-2.0-unsigned.ipa \
+            || gh release upload qingliao-ipa-verify build/qingliao-2.0-unsigned.ipa \
                --repo ${{ github.repository }} --clobber
           echo "RELEASE_UPLOADED"
 
